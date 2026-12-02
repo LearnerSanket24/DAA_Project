@@ -143,7 +143,6 @@ DAA-CP/
 │   │   ├── middleware/            # auth.ts, rateLimit.ts, errorHandler.ts
 │   │   └── routes/                # auth, files, folders, versions, analytics, lab
 │   ├── tests/                     # algorithms, api.integration, performance tests
-│   └── Dockerfile                 # Multi-stage Linux Docker build for Render
 ├── client/                        # React 19 + Vite + Three.js frontend
 │   ├── src/
 │   │   ├── App.tsx                # Public routing (/, /signin, /signup) & Workspace
@@ -165,8 +164,10 @@ DAA-CP/
 │   ├── API_REFERENCE.md
 │   ├── COMPLEXITY_AND_BENCHMARKS.md
 │   └── TEST_REPORT.md
+├── .dockerignore
 ├── .env.example
-├── vercel.json
+├── Dockerfile                     # Unified multi-stage Docker build (C++17 + React + Express)
+├── render.yaml                    # Single-service Render Blueprint configuration
 └── package.json
 ```
 
@@ -232,13 +233,48 @@ npm run build
 
 ---
 
-## Production Deployment
+## Production Deployment (Single-Service Render + Supabase)
 
-| Target | Configuration | Notes |
-| :--- | :--- | :--- |
-| **Database & Storage (Supabase)** | [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql) | Creates RLS-protected tables, atomic quota/dedup RPCs, and the private `smartvault-objects` bucket. Add your Vercel URL under **Auth → URL Configuration**. |
-| **Backend (Render Docker)** | [`server/Dockerfile`](server/Dockerfile) | Multi-stage Docker build from repository root (`.` build context): compiles `smartvault-engine` with `gcc:13-bookworm` and runs the Express API on `node:22-bookworm-slim`. Set `ALLOWED_ORIGIN` to your Vercel domain. |
-| **Frontend (Vercel)** | [`vercel.json`](vercel.json) | Builds `client/dist` with SPA rewrites. Set `VITE_API_BASE_URL` to your Render backend URL alongside `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`. |
+SmartVault deploys as **one unified Docker Web Service on Render** (serving the React + Vite frontend, TypeScript/Express API, and Linux C++17 compression engine from a single domain with same-origin `/api` requests) connected to **Supabase** for Auth, PostgreSQL, and Private Object Storage.
+
+### 1. Apply Supabase Migration
+1. Open the **SQL Editor** in your Supabase project and execute [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql).
+2. This creates the owner-scoped tables, RLS policies, atomic quota/deduplication RPCs, and private `smartvault-objects` bucket.
+
+### 2. Deploy on Render (Blueprint or Manual Docker Web Service)
+- **Option A — Blueprint (`render.yaml`):** In Render Dashboard, click **New → Blueprint**, select your GitHub repository, and let [`render.yaml`](render.yaml) configure the `smartvault` Docker service (`Dockerfile` at repo root, build context `.`, health check `/api/health`).
+- **Option B — Manual Web Service:**
+  - **Runtime:** `Docker`
+  - **Dockerfile Path:** `./Dockerfile`
+  - **Docker Build Context:** `.`
+  - **Health Check Path:** `/api/health`
+  - **Instance:** `Free` (or higher)
+
+### 3. Configure Render Environment Variables
+Set these variables in Render (build-time `VITE_*` variables are declared as Docker `ARG`s in [`Dockerfile`](Dockerfile); `SUPABASE_SERVICE_ROLE_KEY` stays strictly server-side at runtime):
+
+| Variable | Value / Notes |
+| :--- | :--- |
+| `NODE_ENV` | `production` |
+| `PORT` | `4000` |
+| `STORAGE_MODE` | `supabase` |
+| `SUPABASE_URL` | `https://<your-project-ref>.supabase.co` |
+| `SUPABASE_ANON_KEY` | Your Supabase `anon` key |
+| `SUPABASE_SERVICE_ROLE_KEY` | Your Supabase `service_role` key *(server-side secret only)* |
+| `SUPABASE_STORAGE_BUCKET` | `smartvault-objects` |
+| `VITE_SUPABASE_URL` | `https://<your-project-ref>.supabase.co` *(Docker build arg)* |
+| `VITE_SUPABASE_ANON_KEY` | Your Supabase `anon` key *(Docker build arg)* |
+| `MAX_FILE_BYTES` | `10485760` |
+| `DEFAULT_QUOTA_BYTES` | `104857600` |
+| `MAX_ENGINE_CONCURRENCY` | `1` *(recommended for Render free-tier memory)* |
+| `ENGINE_TIMEOUT_MS` | `60000` |
+
+### 4. Update Supabase Auth URL Configuration
+Once Render assigns your live URL (e.g. `https://smartvault.onrender.com`), open **Supabase → Authentication → URL Configuration** and set:
+- **Site URL:** `https://smartvault.onrender.com`
+- **Redirect URLs:** `https://smartvault.onrender.com/**` and `http://localhost:5173/**`
+
+> **Free-Tier Notes:** Render's free Web Service may sleep after inactivity (cold start on first load), and permanent files always remain in Supabase Storage rather than Render's ephemeral container filesystem.
 
 ---
 

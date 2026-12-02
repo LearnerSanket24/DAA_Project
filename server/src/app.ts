@@ -1,6 +1,8 @@
 import cors from 'cors';
 import express, { type Express } from 'express';
 import helmet from 'helmet';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AppConfig } from './config.js';
 import { EngineRunner } from './engine/engineRunner.js';
 import { type AuthenticatedRequest, requireAuth } from './middleware/auth.js';
@@ -38,7 +40,24 @@ export function createApp(
     });
 
   const app = express();
-  app.use(helmet());
+  app.set('trust proxy', 1);
+
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'"],
+          imgSrc: ["'self'", 'data:', 'blob:'],
+          connectSrc: ["'self'", 'https://*.supabase.co', 'wss://*.supabase.co'],
+          workerSrc: ["'self'", 'blob:'],
+          fontSrc: ["'self'", 'data:'],
+        },
+      },
+    })
+  );
+
   app.use(
     cors({
       origin: (origin, cb) => {
@@ -101,8 +120,48 @@ export function createApp(
   app.use('/api/files/:id/versions', authGuard, writeLimiter, createVersionsRouter(store.repo, engine, config));
   app.use('/api/files', authGuard, writeLimiter, createFilesRouter(store.repo, engine, config));
   app.use('/api/folders', authGuard, writeLimiter, createFoldersRouter(store.repo, engine, config));
-  app.use('/api', authGuard, createAnalyticsRouter(store.repo, config));
+  app.use('/api', createAnalyticsRouter(store.repo, config, authGuard));
   app.use('/api/lab', authGuard, writeLimiter, createLabRouter(store.repo, engine, config));
+
+  // Explicit 404 JSON for unmatched /api routes so SPA fallback never intercepts API calls
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: {
+        code: 'NOT_FOUND',
+        message: `API route not found: ${req.method} ${req.originalUrl}`,
+        requestId: req.requestId,
+      },
+    });
+  });
+
+  // Serve compiled React + Vite frontend & SPA fallback when clientDistDir is present
+  const indexHtmlPath = path.join(config.clientDistDir, 'index.html');
+  if (fs.existsSync(indexHtmlPath)) {
+    const assetsDir = path.join(config.clientDistDir, 'assets');
+    if (fs.existsSync(assetsDir)) {
+      app.use(
+        '/assets',
+        express.static(assetsDir, {
+          maxAge: '1y',
+          immutable: true,
+        })
+      );
+    }
+
+    app.use(
+      express.static(config.clientDistDir, {
+        index: false,
+        maxAge: '1h',
+      })
+    );
+
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res, next) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(indexHtmlPath, (err) => {
+        if (err) next(err);
+      });
+    });
+  }
 
   app.use(errorHandler);
 

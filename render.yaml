@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: smartvault
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 4000
+      - key: STORAGE_MODE
+        value: supabase
+      - key: SUPABASE_STORAGE_BUCKET
+        value: smartvault-objects
+      - key: MAX_FILE_BYTES
+        value: 10485760
+      - key: DEFAULT_QUOTA_BYTES
+        value: 104857600
+      - key: MAX_ENGINE_CONCURRENCY
+        value: 1
+      - key: ENGINE_TIMEOUT_MS
+        value: 60000
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: VITE_SUPABASE_URL
+        sync: false
+      - key: VITE_SUPABASE_ANON_KEY
+        sync: false

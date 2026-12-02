@@ -1,14 +1,19 @@
-import { Router } from 'express';
+import { type RequestHandler, Router } from 'express';
 import type { AppConfig } from '../config.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import type { VaultRepository } from '../storage/types.js';
 
 const ALLOWED_CLIENT_ALGORITHMS = new Set(['MERGE_SORT', 'BINARY_SEARCH']);
 
-export function createAnalyticsRouter(repo: VaultRepository, config: AppConfig): Router {
+export function createAnalyticsRouter(
+  repo: VaultRepository,
+  config: AppConfig,
+  authGuard?: RequestHandler
+): Router {
   const router = Router();
+  const guard: RequestHandler[] = authGuard ? [authGuard] : [];
 
-  router.get('/analytics', async (req, res, next) => {
+  router.get('/analytics', ...guard, async (req, res, next) => {
     try {
       const authReq = req as AuthenticatedRequest;
       const analytics = await repo.getAnalytics(authReq.user!.id, config.defaultQuotaBytes);
@@ -18,7 +23,7 @@ export function createAnalyticsRouter(repo: VaultRepository, config: AppConfig):
     }
   });
 
-  router.post('/metrics', async (req, res, next) => {
+  router.post('/metrics', ...guard, async (req, res, next) => {
     try {
       const authReq = req as AuthenticatedRequest;
       const { algorithm, inputSize, outputBytes, durationMs, status, errorMessage } = req.body as {

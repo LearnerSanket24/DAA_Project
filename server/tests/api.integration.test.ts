@@ -316,4 +316,45 @@ describe('SmartVault API Integration & Acceptance Tests (AT-01..AT-09)', () => {
       .set('Authorization', `Bearer ${tokenB}`);
     expect(corruptedDl.status).toBe(500);
   });
+
+  it('Single-service SPA serving: serves frontend routes, isolates unmatched /api 404s, and allows Supabase CSP', async () => {
+    const spaDir = path.join(tempDir, 'client-dist');
+    await fs.mkdir(path.join(spaDir, 'assets'), { recursive: true });
+    await fs.writeFile(path.join(spaDir, 'index.html'), '<!doctype html><html><body>SmartVault SPA</body></html>');
+    await fs.writeFile(path.join(spaDir, 'assets', 'app.js'), 'console.log("ok");');
+
+    const spaInstance = createApp(
+      loadConfig({
+        nodeEnv: 'production',
+        storageMode: 'local',
+        localDataDir: path.join(tempDir, 'spa-data'),
+        clientDistDir: spaDir,
+      })
+    );
+
+    try {
+      const health = await request(spaInstance.app).get('/api/health');
+      expect(health.status).toBe(200);
+      expect(health.body.status).toBe('ok');
+
+      const missingApi = await request(spaInstance.app).get('/api/does-not-exist');
+      expect(missingApi.status).toBe(404);
+      expect(missingApi.headers['content-type']).toMatch(/application\/json/);
+      expect(missingApi.body.error.code).toBe('NOT_FOUND');
+
+      for (const route of ['/', '/signin', '/signup', '/dashboard']) {
+        const res = await request(spaInstance.app).get(route);
+        expect(res.status).toBe(200);
+        expect(res.headers['content-type']).toMatch(/text\/html/);
+        expect(res.text).toContain('SmartVault SPA');
+        expect(res.headers['content-security-policy']).toContain('https://*.supabase.co');
+      }
+
+      const asset = await request(spaInstance.app).get('/assets/app.js');
+      expect(asset.status).toBe(200);
+      expect(asset.headers['cache-control']).toContain('immutable');
+    } finally {
+      spaInstance.store.close?.();
+    }
+  });
 });

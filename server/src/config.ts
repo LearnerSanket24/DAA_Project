@@ -40,6 +40,7 @@ export interface AppConfig {
   storageMode: StorageMode;
   allowedOrigins: string[];
   enginePath: string;
+  clientDistDir: string;
   localDataDir: string;
   maxFileBytes: number;
   defaultQuotaBytes: number;
@@ -83,6 +84,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     storageMode,
     allowedOrigins,
     enginePath: process.env.ENGINE_PATH ?? defaultEnginePath(),
+    clientDistDir: process.env.CLIENT_DIST_DIR ?? path.join(repoRoot, 'client', 'dist'),
     localDataDir: process.env.LOCAL_DATA_DIR ?? path.join(repoRoot, '.smartvault-data'),
     maxFileBytes: Number(process.env.MAX_FILE_BYTES ?? 10 * 1024 * 1024),
     defaultQuotaBytes: Number(process.env.DEFAULT_QUOTA_BYTES ?? 100 * 1024 * 1024),
