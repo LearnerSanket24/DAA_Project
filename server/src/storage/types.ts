@@ -1,15 +1,22 @@
 import type {
+  AdminAuditLogRecord,
+  AdminPlatformOverview,
+  AdminUserSummary,
   AnalyticsSummary,
   BenchmarkRecord,
   CodecName,
   DriveFileRecord,
   FileVersionRecord,
   FolderRecord,
+  UserRole,
+  UserStatus,
 } from '../../../shared/src/types.js';
 
 export interface AuthUser {
   id: string;
   email: string;
+  role: UserRole;
+  status: UserStatus;
 }
 
 export interface StorageObjectRecord {
@@ -142,4 +149,48 @@ export interface VaultRepository {
   putBlob(objectPath: string, data: Buffer): Promise<void>;
   getBlob(objectPath: string): Promise<Buffer>;
   deleteBlob(objectPath: string): Promise<void>;
+
+  // Admin Platform Management (metadata & aggregated usage only — never raw file contents)
+  getUserAccountMeta(
+    userId: string,
+    email: string,
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<{ role: UserRole; status: UserStatus; quotaBytes: number; usedBytes: number }>;
+  listAdminUsers(
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<AdminUserSummary[]>;
+  adminCreateUser(input: {
+    email: string;
+    password: string;
+    role: UserRole;
+    quotaBytes: number;
+  }): Promise<AdminUserSummary>;
+  adminUpdateUser(
+    targetUserId: string,
+    patch: { role?: UserRole; status?: UserStatus; quotaBytes?: number },
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<AdminUserSummary>;
+  adminReconcileUserStorage(
+    targetUserId: string,
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<{ user: AdminUserSummary; prunedObjects: number; removedPaths: string[] }>;
+  adminDeleteUser(targetUserId: string): Promise<{ removedObjectPaths: string[] }>;
+  getAdminOverview(
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[],
+    runtimeInfo: AdminPlatformOverview['runtimeInfo']
+  ): Promise<AdminPlatformOverview>;
+  recordAdminAudit(input: {
+    adminUserId: string;
+    adminEmail: string;
+    action: string;
+    targetUserId?: string | null;
+    targetEmail?: string | null;
+    details?: string | null;
+  }): Promise<AdminAuditLogRecord>;
+  listAdminAuditLogs(limit?: number): Promise<AdminAuditLogRecord[]>;
 }

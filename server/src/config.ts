@@ -51,6 +51,7 @@ export interface AppConfig {
   engineTimeoutMs: number;
   maxZipBytes: number;
   authSecret: string;
+  adminEmails: string[];
   supabaseUrl: string;
   supabaseAnonKey: string;
   supabaseServiceRoleKey: string;
@@ -81,6 +82,11 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     allowedOrigins.push(process.env.RENDER_EXTERNAL_URL.trim().replace(/\/+$/, ''));
   }
 
+  const adminEmails = (process.env.ADMIN_EMAILS ?? '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
   return {
     port: Number(process.env.PORT ?? 4000),
     nodeEnv: process.env.NODE_ENV ?? 'development',
@@ -98,6 +104,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     engineTimeoutMs: Number(process.env.ENGINE_TIMEOUT_MS ?? 60_000),
     maxZipBytes: Number(process.env.MAX_ZIP_BYTES ?? 100 * 1024 * 1024),
     authSecret: process.env.AUTH_SECRET ?? 'smartvault-dev-secret-change-in-production',
+    adminEmails,
     supabaseUrl,
     supabaseAnonKey,
     supabaseServiceRoleKey,

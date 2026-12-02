@@ -7,9 +7,11 @@ import {
   LogOut,
   Shield,
   Box,
+  ShieldAlert,
 } from 'lucide-react';
-import type { AnalyticsSummary, DriveFileRecord, FolderRecord } from '../../shared/src/types.js';
+import type { AnalyticsSummary, DriveFileRecord, FolderRecord, UserRole } from '../../shared/src/types.js';
 import { type AuthSession, createApiClient } from './api/client.js';
+import { AdminView } from './components/AdminView.js';
 import { AnalyticsSettingsView } from './components/AnalyticsSettingsView.js';
 import { AuthView } from './components/AuthView.js';
 import { CompressionLabView } from './components/CompressionLabView.js';
@@ -34,7 +36,7 @@ function getRouteFromPath(): PublicRoute {
 
 const SESSION_STORAGE_KEY = 'smartvault_session_v1';
 
-type Tab = 'dashboard' | 'drive' | 'lab' | 'analytics';
+type Tab = 'dashboard' | 'drive' | 'lab' | 'analytics' | 'admin';
 
 function loadStoredSession(): AuthSession | null {
   try {
@@ -54,6 +56,7 @@ export const App: React.FC = () => {
   const [session, setSession] = useState<AuthSession | null>(() => loadStoredSession());
   const [publicRoute, setPublicRoute] = useState<PublicRoute>(() => getRouteFromPath());
   const [tab, setTab] = useState<Tab>('dashboard');
+  const [userRole, setUserRole] = useState<UserRole>('user');
   const [ambient3d, setAmbient3d] = useState(true);
   const [storageMode, setStorageMode] = useState<string>('local');
 
@@ -119,6 +122,7 @@ export const App: React.FC = () => {
         api.getAnalytics(),
       ]);
       setStorageMode(meRes.storageMode);
+      setUserRole(meRes.user.role ?? 'user');
       setFiles(filesRes.files);
       setFolders(foldersRes.folders);
       setAnalytics(analyticsRes.analytics);
@@ -172,6 +176,8 @@ export const App: React.FC = () => {
     } finally {
       localStorage.removeItem(SESSION_STORAGE_KEY);
       setSession(null);
+      setUserRole('user');
+      setTab('dashboard');
       setPublicRoute('landing');
       setFiles([]);
       setFolders([]);
@@ -250,6 +256,15 @@ export const App: React.FC = () => {
           >
             <BarChart2 size={17} /> Analytics &amp; Settings
           </button>
+          {userRole === 'admin' && (
+            <button
+              type="button"
+              className={`nav-btn ${tab === 'admin' ? 'active' : ''}`}
+              onClick={() => setTab('admin')}
+            >
+              <ShieldAlert size={17} /> Admin Console
+            </button>
+          )}
 
           <div style={{ marginTop: 'auto', paddingTop: 14, borderTop: '1px solid rgba(197, 211, 224, 0.75)', display: 'grid', gap: 6 }}>
             <button
@@ -263,6 +278,7 @@ export const App: React.FC = () => {
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.78rem', padding: '4px 10px' }} className="muted">
               <Shield size={13} color="#059669" />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{session.user.email}</span>
+              {userRole === 'admin' && <span className="badge badge-amber">ADMIN</span>}
             </div>
             <button type="button" className="nav-btn" onClick={() => void handleLogout()}>
               <LogOut size={16} /> Sign Out
@@ -310,6 +326,10 @@ export const App: React.FC = () => {
             onRefresh={refreshAll}
             onLogout={handleLogout}
           />
+        )}
+
+        {tab === 'admin' && userRole === 'admin' && (
+          <AdminView api={api} currentUserId={session.user.id} />
         )}
       </main>
     </div>

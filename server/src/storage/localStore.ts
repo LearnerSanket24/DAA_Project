@@ -4,12 +4,17 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
+  AdminAuditLogRecord,
+  AdminPlatformOverview,
+  AdminUserSummary,
   AnalyticsSummary,
   BenchmarkRecord,
   CodecName,
   DriveFileRecord,
   FileVersionRecord,
   FolderRecord,
+  UserRole,
+  UserStatus,
 } from '../../../shared/src/types.js';
 import { buildFolderPathMapDfs } from '../algorithms/dfs.js';
 import {
@@ -102,7 +107,20 @@ export class LocalStore implements VaultRepository, AuthService {
         user_id TEXT PRIMARY KEY,
         quota_bytes INTEGER NOT NULL,
         used_bytes INTEGER NOT NULL DEFAULT 0,
+        role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user','admin')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suspended')),
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_audit_logs (
+        id TEXT PRIMARY KEY,
+        admin_user_id TEXT NOT NULL,
+        admin_email TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_user_id TEXT,
+        target_email TEXT,
+        details TEXT,
+        created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS folders (
@@ -169,7 +187,17 @@ export class LocalStore implements VaultRepository, AuthService {
       CREATE INDEX IF NOT EXISTS idx_versions_file ON file_versions(file_id, version_number);
       CREATE INDEX IF NOT EXISTS idx_versions_object ON file_versions(object_id);
       CREATE INDEX IF NOT EXISTS idx_benchmarks_user_time ON benchmarks(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_logs(created_at DESC);
     `);
+
+    // Backfill role/status columns on existing local SQLite databases
+    const quotaCols = this.db.prepare('PRAGMA table_info(user_quotas)').all() as Array<{ name: string }>;
+    if (!quotaCols.some((c) => c.name === 'role')) {
+      this.db.exec("ALTER TABLE user_quotas ADD COLUMN role TEXT NOT NULL DEFAULT 'user'");
+    }
+    if (!quotaCols.some((c) => c.name === 'status')) {
+      this.db.exec("ALTER TABLE user_quotas ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
+    }
   }
 
   close(): void {
@@ -225,7 +253,7 @@ export class LocalStore implements VaultRepository, AuthService {
       throw err;
     }
 
-    const user: AuthUser = { id, email: cleanEmail };
+    const user: AuthUser = { id, email: cleanEmail, role: 'user', status: 'active' };
     return { user, accessToken: this.signToken(user) };
   }
 
@@ -239,7 +267,16 @@ export class LocalStore implements VaultRepository, AuthService {
       throw new StorageDomainError('INVALID_CREDENTIALS', 'Invalid email or password', 401);
     }
 
-    const user: AuthUser = { id: row.id, email: row.email };
+    const meta = this.ensureQuotaSync(row.id, this.defaultQuotaBytes);
+    if (meta.status === 'suspended') {
+      throw new StorageDomainError(
+        'ACCOUNT_SUSPENDED',
+        'This account has been suspended by an administrator',
+        403
+      );
+    }
+
+    const user: AuthUser = { id: row.id, email: row.email, role: meta.role, status: meta.status };
     return { user, accessToken: this.signToken(user) };
   }
 
@@ -290,27 +327,52 @@ export class LocalStore implements VaultRepository, AuthService {
         .prepare('SELECT id, email FROM local_users WHERE id = ?')
         .get(claims.sub) as { id: string; email: string } | undefined;
       if (!userRow) return null;
-      return { id: userRow.id, email: userRow.email };
+      const quotaRow = this.db
+        .prepare('SELECT role, status FROM user_quotas WHERE user_id = ?')
+        .get(userRow.id) as { role?: UserRole; status?: UserStatus } | undefined;
+      return {
+        id: userRow.id,
+        email: userRow.email,
+        role: quotaRow?.role ?? 'user',
+        status: quotaRow?.status ?? 'active',
+      };
     } catch {
       return null;
     }
   }
 
-  private ensureQuotaSync(userId: string, defaultQuotaBytes: number): { quotaBytes: number; usedBytes: number } {
+  private ensureQuotaSync(
+    userId: string,
+    defaultQuotaBytes: number
+  ): { quotaBytes: number; usedBytes: number; role: UserRole; status: UserStatus } {
     const existing = this.db
-      .prepare('SELECT quota_bytes, used_bytes FROM user_quotas WHERE user_id = ?')
-      .get(userId) as { quota_bytes: number; used_bytes: number } | undefined;
+      .prepare('SELECT quota_bytes, used_bytes, role, status FROM user_quotas WHERE user_id = ?')
+      .get(userId) as
+      | { quota_bytes: number; used_bytes: number; role: UserRole; status: UserStatus }
+      | undefined;
     if (existing) {
-      return { quotaBytes: existing.quota_bytes, usedBytes: existing.used_bytes };
+      return {
+        quotaBytes: existing.quota_bytes,
+        usedBytes: existing.used_bytes,
+        role: existing.role ?? 'user',
+        status: existing.status ?? 'active',
+      };
     }
     const ts = nowIso();
     this.db
-      .prepare('INSERT OR IGNORE INTO user_quotas (user_id, quota_bytes, used_bytes, updated_at) VALUES (?, ?, 0, ?)')
+      .prepare(
+        "INSERT OR IGNORE INTO user_quotas (user_id, quota_bytes, used_bytes, role, status, updated_at) VALUES (?, ?, 0, 'user', 'active', ?)"
+      )
       .run(userId, defaultQuotaBytes, ts);
     const row = this.db
-      .prepare('SELECT quota_bytes, used_bytes FROM user_quotas WHERE user_id = ?')
-      .get(userId) as { quota_bytes: number; used_bytes: number };
-    return { quotaBytes: row.quota_bytes, usedBytes: row.used_bytes };
+      .prepare('SELECT quota_bytes, used_bytes, role, status FROM user_quotas WHERE user_id = ?')
+      .get(userId) as { quota_bytes: number; used_bytes: number; role: UserRole; status: UserStatus };
+    return {
+      quotaBytes: row.quota_bytes,
+      usedBytes: row.used_bytes,
+      role: row.role ?? 'user',
+      status: row.status ?? 'active',
+    };
   }
 
   async ensureUserQuota(userId: string, defaultQuotaBytes: number): Promise<{ quotaBytes: number; usedBytes: number }> {
@@ -1211,5 +1273,360 @@ export class LocalStore implements VaultRepository, AuthService {
   async deleteBlob(objectPath: string): Promise<void> {
     const target = this.resolveSafeBlobPath(objectPath);
     await fs.rm(target, { force: true }).catch(() => undefined);
+  }
+
+  async getUserAccountMeta(
+    userId: string,
+    email: string,
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<{ role: UserRole; status: UserStatus; quotaBytes: number; usedBytes: number }> {
+    const quota = this.ensureQuotaSync(userId, defaultQuotaBytes);
+    const isBootstrapAdmin = adminEmails.includes(email.trim().toLowerCase());
+    return {
+      role: isBootstrapAdmin ? 'admin' : quota.role,
+      status: quota.status,
+      quotaBytes: quota.quotaBytes,
+      usedBytes: quota.usedBytes,
+    };
+  }
+
+  private buildAdminUserSummarySync(
+    userRow: { id: string; email: string; created_at: string },
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): AdminUserSummary {
+    const quota = this.ensureQuotaSync(userRow.id, defaultQuotaBytes);
+    const isBootstrapAdmin = adminEmails.includes(userRow.email.trim().toLowerCase());
+    const role: UserRole = isBootstrapAdmin ? 'admin' : quota.role;
+
+    const fileCnt = (
+      this.db.prepare('SELECT COUNT(*) AS cnt FROM files WHERE user_id = ?').get(userRow.id) as { cnt: number }
+    ).cnt;
+    const folderCnt = (
+      this.db.prepare('SELECT COUNT(*) AS cnt FROM folders WHERE user_id = ?').get(userRow.id) as { cnt: number }
+    ).cnt;
+    const verAgg = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(so.original_bytes), 0) AS logical_bytes
+         FROM file_versions fv
+         JOIN storage_objects so ON so.id = fv.object_id
+         WHERE fv.user_id = ?`
+      )
+      .get(userRow.id) as { cnt: number; logical_bytes: number };
+    const objAgg = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt,
+                COALESCE(SUM(original_bytes), 0) AS unique_orig,
+                COALESCE(SUM(stored_bytes), 0) AS physical_bytes
+         FROM storage_objects
+         WHERE user_id = ? AND state = 'ready'`
+      )
+      .get(userRow.id) as { cnt: number; unique_orig: number; physical_bytes: number };
+
+    const logicalBytes = Number(verAgg.logical_bytes);
+    const physicalStoredBytes = Number(objAgg.physical_bytes);
+    return {
+      id: userRow.id,
+      email: userRow.email,
+      role,
+      status: quota.status,
+      createdAt: userRow.created_at,
+      lastSignInAt: null,
+      quotaBytes: quota.quotaBytes,
+      usedBytes: quota.usedBytes,
+      logicalBytes,
+      uniqueOriginalBytes: Number(objAgg.unique_orig),
+      physicalStoredBytes,
+      savingsPercent: calcSavingsPercent(logicalBytes, physicalStoredBytes),
+      fileCount: Number(fileCnt),
+      versionCount: Number(verAgg.cnt),
+      folderCount: Number(folderCnt),
+      uniqueObjectCount: Number(objAgg.cnt),
+    };
+  }
+
+  async listAdminUsers(
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<AdminUserSummary[]> {
+    const rows = this.db
+      .prepare('SELECT id, email, created_at FROM local_users ORDER BY created_at DESC')
+      .all() as Array<{ id: string; email: string; created_at: string }>;
+    return rows.map((r) => this.buildAdminUserSummarySync(r, defaultQuotaBytes, adminEmails));
+  }
+
+  async adminCreateUser(input: {
+    email: string;
+    password: string;
+    role: UserRole;
+    quotaBytes: number;
+  }): Promise<AdminUserSummary> {
+    const cleanEmail = input.email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
+    }
+    if (input.password.length < 6) {
+      throw new StorageDomainError('WEAK_PASSWORD', 'Password must be at least 6 characters', 400);
+    }
+    const existing = this.db
+      .prepare('SELECT id FROM local_users WHERE email = ?')
+      .get(cleanEmail) as { id: string } | undefined;
+    if (existing) {
+      throw new StorageDomainError('EMAIL_EXISTS', 'An account with this email already exists', 409);
+    }
+
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare('INSERT INTO local_users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)')
+        .run(id, cleanEmail, hashPassword(input.password), ts);
+      this.db
+        .prepare(
+          "INSERT INTO user_quotas (user_id, quota_bytes, used_bytes, role, status, updated_at) VALUES (?, ?, 0, ?, 'active', ?)"
+        )
+        .run(id, input.quotaBytes, input.role, ts);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return this.buildAdminUserSummarySync({ id, email: cleanEmail, created_at: ts }, input.quotaBytes, []);
+  }
+
+  async adminUpdateUser(
+    targetUserId: string,
+    patch: { role?: UserRole; status?: UserStatus; quotaBytes?: number },
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<AdminUserSummary> {
+    const userRow = this.db
+      .prepare('SELECT id, email, created_at FROM local_users WHERE id = ?')
+      .get(targetUserId) as { id: string; email: string; created_at: string } | undefined;
+    if (!userRow) {
+      throw new StorageDomainError('USER_NOT_FOUND', 'User not found', 404);
+    }
+    const cur = this.ensureQuotaSync(targetUserId, defaultQuotaBytes);
+    const nextRole = patch.role ?? cur.role;
+    const nextStatus = patch.status ?? cur.status;
+    const nextQuota = patch.quotaBytes !== undefined ? patch.quotaBytes : cur.quotaBytes;
+    if (nextQuota < 0 || !Number.isFinite(nextQuota)) {
+      throw new StorageDomainError('INVALID_QUOTA', 'Quota must be a non-negative number', 400);
+    }
+
+    this.db
+      .prepare('UPDATE user_quotas SET role = ?, status = ?, quota_bytes = ?, updated_at = ? WHERE user_id = ?')
+      .run(nextRole, nextStatus, Math.floor(nextQuota), nowIso(), targetUserId);
+
+    return this.buildAdminUserSummarySync(userRow, defaultQuotaBytes, adminEmails);
+  }
+
+  async adminReconcileUserStorage(
+    targetUserId: string,
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<{ user: AdminUserSummary; prunedObjects: number; removedPaths: string[] }> {
+    const userRow = this.db
+      .prepare('SELECT id, email, created_at FROM local_users WHERE id = ?')
+      .get(targetUserId) as { id: string; email: string; created_at: string } | undefined;
+    if (!userRow) {
+      throw new StorageDomainError('USER_NOT_FOUND', 'User not found', 404);
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    const removedPaths: string[] = [];
+    try {
+      const orphans = this.db
+        .prepare(
+          `SELECT id, object_path FROM storage_objects
+           WHERE user_id = ? AND (state != 'ready' OR NOT EXISTS (
+             SELECT 1 FROM file_versions fv WHERE fv.object_id = storage_objects.id
+           ))`
+        )
+        .all(targetUserId) as Array<{ id: string; object_path: string }>;
+
+      for (const o of orphans) {
+        this.db.prepare('DELETE FROM storage_objects WHERE id = ?').run(o.id);
+        removedPaths.push(o.object_path);
+      }
+
+      const actual = this.db
+        .prepare("SELECT COALESCE(SUM(stored_bytes), 0) AS total FROM storage_objects WHERE user_id = ? AND state = 'ready'")
+        .get(targetUserId) as { total: number };
+      this.db
+        .prepare('UPDATE user_quotas SET used_bytes = ?, updated_at = ? WHERE user_id = ?')
+        .run(Number(actual.total), nowIso(), targetUserId);
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const user = this.buildAdminUserSummarySync(userRow, defaultQuotaBytes, adminEmails);
+    return { user, prunedObjects: removedPaths.length, removedPaths };
+  }
+
+  async adminDeleteUser(targetUserId: string): Promise<{ removedObjectPaths: string[] }> {
+    const userRow = this.db
+      .prepare('SELECT id FROM local_users WHERE id = ?')
+      .get(targetUserId) as { id: string } | undefined;
+    if (!userRow) {
+      throw new StorageDomainError('USER_NOT_FOUND', 'User not found', 404);
+    }
+
+    const objRows = this.db
+      .prepare('SELECT object_path FROM storage_objects WHERE user_id = ?')
+      .all(targetUserId) as Array<{ object_path: string }>;
+    const removedObjectPaths = objRows.map((o) => o.object_path);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM files WHERE user_id = ?').run(targetUserId);
+      this.db.prepare('DELETE FROM folders WHERE user_id = ?').run(targetUserId);
+      this.db.prepare('DELETE FROM storage_objects WHERE user_id = ?').run(targetUserId);
+      this.db.prepare('DELETE FROM benchmarks WHERE user_id = ?').run(targetUserId);
+      this.db.prepare('DELETE FROM user_quotas WHERE user_id = ?').run(targetUserId);
+      this.db.prepare('DELETE FROM local_users WHERE id = ?').run(targetUserId);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return { removedObjectPaths };
+  }
+
+  async getAdminOverview(
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[],
+    runtimeInfo: AdminPlatformOverview['runtimeInfo']
+  ): Promise<AdminPlatformOverview> {
+    const users = await this.listAdminUsers(defaultQuotaBytes, adminEmails);
+    const objectRows = this.db
+      .prepare("SELECT codec, original_bytes, stored_bytes FROM storage_objects WHERE state = 'ready'")
+      .all() as Array<{ codec: CodecName; original_bytes: number; stored_bytes: number }>;
+
+    const codecDistribution: AdminPlatformOverview['codecDistribution'] = {
+      HUFFMAN: { count: 0, originalBytes: 0, storedBytes: 0 },
+      LZW: { count: 0, originalBytes: 0, storedBytes: 0 },
+      RLE: { count: 0, originalBytes: 0, storedBytes: 0 },
+      STORE: { count: 0, originalBytes: 0, storedBytes: 0 },
+    };
+
+    for (const o of objectRows) {
+      const bucket = codecDistribution[o.codec];
+      if (bucket) {
+        bucket.count++;
+        bucket.originalBytes += Number(o.original_bytes);
+        bucket.storedBytes += Number(o.stored_bytes);
+      }
+    }
+
+    const benchRows = this.db
+      .prepare('SELECT * FROM benchmarks ORDER BY created_at DESC LIMIT 60')
+      .all() as Array<Record<string, unknown>>;
+
+    const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
+    const recentBenchmarks: BenchmarkRecord[] = benchRows.map((b) => ({
+      id: String(b.id),
+      userId: String(b.user_id),
+      fileId: b.file_id ? String(b.file_id) : null,
+      versionId: b.version_id ? String(b.version_id) : null,
+      algorithm: String(b.algorithm),
+      inputSize: Number(b.input_size),
+      outputBytes: Number(b.output_bytes),
+      durationMs: Number(b.duration_ms),
+      status: String(b.status) as 'SUCCESS' | 'FAILED',
+      errorMessage: b.error_message ? String(b.error_message) : null,
+      createdAt: String(b.created_at),
+    }));
+
+    const failedBenchmarks24h = recentBenchmarks.filter(
+      (b) => b.status === 'FAILED' && Date.parse(b.createdAt) >= cutoff24h
+    ).length;
+
+    const totalQuotaBytes = users.reduce((s, u) => s + u.quotaBytes, 0);
+    const logicalBytes = users.reduce((s, u) => s + u.logicalBytes, 0);
+    const uniqueOriginalBytes = users.reduce((s, u) => s + u.uniqueOriginalBytes, 0);
+    const physicalStoredBytes = users.reduce((s, u) => s + u.physicalStoredBytes, 0);
+    const totalSavingsBytes = Math.max(0, logicalBytes - physicalStoredBytes);
+
+    return {
+      totalUsers: users.length,
+      activeUsers: users.filter((u) => u.status === 'active').length,
+      suspendedUsers: users.filter((u) => u.status === 'suspended').length,
+      adminUsers: users.filter((u) => u.role === 'admin').length,
+      totalFiles: users.reduce((s, u) => s + u.fileCount, 0),
+      totalVersions: users.reduce((s, u) => s + u.versionCount, 0),
+      totalFolders: users.reduce((s, u) => s + u.folderCount, 0),
+      totalUniqueObjects: users.reduce((s, u) => s + u.uniqueObjectCount, 0),
+      totalQuotaBytes,
+      logicalBytes,
+      uniqueOriginalBytes,
+      physicalStoredBytes,
+      totalSavingsBytes,
+      totalSavingsPercent: calcSavingsPercent(logicalBytes, physicalStoredBytes),
+      failedBenchmarks24h,
+      codecDistribution,
+      recentBenchmarks,
+      runtimeInfo,
+    };
+  }
+
+  async recordAdminAudit(input: {
+    adminUserId: string;
+    adminEmail: string;
+    action: string;
+    targetUserId?: string | null;
+    targetEmail?: string | null;
+    details?: string | null;
+  }): Promise<AdminAuditLogRecord> {
+    const id = crypto.randomUUID();
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO admin_audit_logs (id, admin_user_id, admin_email, action, target_user_id, target_email, details, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.adminUserId,
+        input.adminEmail,
+        input.action,
+        input.targetUserId ?? null,
+        input.targetEmail ?? null,
+        input.details ?? null,
+        ts
+      );
+    return {
+      id,
+      adminUserId: input.adminUserId,
+      adminEmail: input.adminEmail,
+      action: input.action,
+      targetUserId: input.targetUserId ?? null,
+      targetEmail: input.targetEmail ?? null,
+      details: input.details ?? null,
+      createdAt: ts,
+    };
+  }
+
+  async listAdminAuditLogs(limit = 50): Promise<AdminAuditLogRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM admin_audit_logs ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      adminUserId: String(r.admin_user_id),
+      adminEmail: String(r.admin_email),
+      action: String(r.action),
+      targetUserId: r.target_user_id ? String(r.target_user_id) : null,
+      targetEmail: r.target_email ? String(r.target_email) : null,
+      details: r.details ? String(r.details) : null,
+      createdAt: String(r.created_at),
+    }));
   }
 }

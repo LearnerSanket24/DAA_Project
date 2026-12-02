@@ -1,11 +1,16 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
+  AdminAuditLogRecord,
+  AdminPlatformOverview,
+  AdminUserSummary,
   AnalyticsSummary,
   BenchmarkRecord,
   CodecName,
   DriveFileRecord,
   FileVersionRecord,
   FolderRecord,
+  UserRole,
+  UserStatus,
 } from '../../../shared/src/types.js';
 import { buildFolderPathMapDfs } from '../algorithms/dfs.js';
 import {
@@ -59,7 +64,7 @@ export class SupabaseStore implements VaultRepository, AuthService {
       );
     }
     return {
-      user: { id: data.user.id, email: data.user.email ?? email },
+      user: { id: data.user.id, email: data.user.email ?? email, role: 'user', status: 'active' },
       accessToken: data.session.access_token,
     };
   }
@@ -74,7 +79,7 @@ export class SupabaseStore implements VaultRepository, AuthService {
       );
     }
     return {
-      user: { id: data.user.id, email: data.user.email ?? email },
+      user: { id: data.user.id, email: data.user.email ?? email, role: 'user', status: 'active' },
       accessToken: data.session.access_token,
     };
   }
@@ -95,7 +100,7 @@ export class SupabaseStore implements VaultRepository, AuthService {
     if (!accessToken) return null;
     const { data, error } = await this.admin.auth.getUser(accessToken);
     if (error || !data.user) return null;
-    return { id: data.user.id, email: data.user.email ?? '' };
+    return { id: data.user.id, email: data.user.email ?? '', role: 'user', status: 'active' };
   }
 
   async ensureUserQuota(userId: string, defaultQuotaBytes: number): Promise<{ quotaBytes: number; usedBytes: number }> {
@@ -684,5 +689,437 @@ export class SupabaseStore implements VaultRepository, AuthService {
 
   async deleteBlob(objectPath: string): Promise<void> {
     await this.admin.storage.from(this.bucketName).remove([objectPath]);
+  }
+
+  async getUserAccountMeta(
+    userId: string,
+    email: string,
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<{ role: UserRole; status: UserStatus; quotaBytes: number; usedBytes: number }> {
+    const quota = await this.ensureUserQuota(userId, defaultQuotaBytes);
+    const isBootstrapAdmin = adminEmails.includes(email.trim().toLowerCase());
+
+    const { data, error } = await this.admin
+      .from('user_quotas')
+      .select('role, status')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) {
+      // Graceful fallback if migration 002 has not yet added role/status columns
+      return {
+        role: isBootstrapAdmin ? 'admin' : 'user',
+        status: 'active',
+        quotaBytes: quota.quotaBytes,
+        usedBytes: quota.usedBytes,
+      };
+    }
+
+    const dbRole = (data?.role as UserRole | undefined) ?? 'user';
+    const dbStatus = (data?.status as UserStatus | undefined) ?? 'active';
+    return {
+      role: isBootstrapAdmin ? 'admin' : dbRole,
+      status: dbStatus,
+      quotaBytes: quota.quotaBytes,
+      usedBytes: quota.usedBytes,
+    };
+  }
+
+  private async listAllAuthUsers() {
+    const users: Array<{
+      id: string;
+      email: string;
+      createdAt: string;
+      lastSignInAt: string | null;
+    }> = [];
+    let page = 1;
+    const perPage = 200;
+    while (page <= 10) {
+      const { data, error } = await this.admin.auth.admin.listUsers({ page, perPage });
+      if (error) throw new StorageDomainError('AUTH_LIST_FAILED', error.message, 500);
+      for (const u of data.users) {
+        users.push({
+          id: u.id,
+          email: u.email ?? '',
+          createdAt: u.created_at,
+          lastSignInAt: u.last_sign_in_at ?? null,
+        });
+      }
+      if (data.users.length < perPage) break;
+      page++;
+    }
+    return users;
+  }
+
+  async listAdminUsers(
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<AdminUserSummary[]> {
+    const [authUsers, quotasRes, filesRes, foldersRes, versionsRes, objectsRes] = await Promise.all([
+      this.listAllAuthUsers(),
+      this.admin.from('user_quotas').select('*'),
+      this.admin.from('files').select('user_id'),
+      this.admin.from('folders').select('user_id'),
+      this.admin
+        .from('file_versions')
+        .select('user_id, storage_object:storage_objects(original_bytes)'),
+      this.admin
+        .from('storage_objects')
+        .select('user_id, original_bytes, stored_bytes')
+        .eq('state', 'ready'),
+    ]);
+
+    const quotaMap = new Map<string, Record<string, unknown>>();
+    for (const q of quotasRes.data ?? []) {
+      quotaMap.set(String(q.user_id), q as Record<string, unknown>);
+    }
+
+    const fileCountMap = new Map<string, number>();
+    for (const f of filesRes.data ?? []) {
+      const uid = String(f.user_id);
+      fileCountMap.set(uid, (fileCountMap.get(uid) ?? 0) + 1);
+    }
+
+    const folderCountMap = new Map<string, number>();
+    for (const fl of foldersRes.data ?? []) {
+      const uid = String(fl.user_id);
+      folderCountMap.set(uid, (folderCountMap.get(uid) ?? 0) + 1);
+    }
+
+    const versionAggMap = new Map<string, { count: number; logicalBytes: number }>();
+    for (const v of versionsRes.data ?? []) {
+      const uid = String(v.user_id);
+      const so = (v as Record<string, unknown>).storage_object as { original_bytes: number } | null;
+      const cur = versionAggMap.get(uid) ?? { count: 0, logicalBytes: 0 };
+      cur.count++;
+      cur.logicalBytes += Number(so?.original_bytes ?? 0);
+      versionAggMap.set(uid, cur);
+    }
+
+    const objAggMap = new Map<string, { count: number; uniqueOrig: number; physicalBytes: number }>();
+    for (const o of objectsRes.data ?? []) {
+      const uid = String(o.user_id);
+      const cur = objAggMap.get(uid) ?? { count: 0, uniqueOrig: 0, physicalBytes: 0 };
+      cur.count++;
+      cur.uniqueOrig += Number(o.original_bytes ?? 0);
+      cur.physicalBytes += Number(o.stored_bytes ?? 0);
+      objAggMap.set(uid, cur);
+    }
+
+    return authUsers.map((u) => {
+      const q = quotaMap.get(u.id);
+      const isBootstrapAdmin = adminEmails.includes(u.email.trim().toLowerCase());
+      const role: UserRole = isBootstrapAdmin
+        ? 'admin'
+        : ((q?.role as UserRole | undefined) ?? 'user');
+      const status: UserStatus = (q?.status as UserStatus | undefined) ?? 'active';
+      const quotaBytes = q ? Number(q.quota_bytes) : defaultQuotaBytes;
+      const usedBytes = q ? Number(q.used_bytes) : 0;
+      const vAgg = versionAggMap.get(u.id) ?? { count: 0, logicalBytes: 0 };
+      const oAgg = objAggMap.get(u.id) ?? { count: 0, uniqueOrig: 0, physicalBytes: 0 };
+
+      return {
+        id: u.id,
+        email: u.email,
+        role,
+        status,
+        createdAt: u.createdAt,
+        lastSignInAt: u.lastSignInAt,
+        quotaBytes,
+        usedBytes,
+        logicalBytes: vAgg.logicalBytes,
+        uniqueOriginalBytes: oAgg.uniqueOrig,
+        physicalStoredBytes: oAgg.physicalBytes,
+        savingsPercent: calcSavingsPercent(vAgg.logicalBytes, oAgg.physicalBytes),
+        fileCount: fileCountMap.get(u.id) ?? 0,
+        versionCount: vAgg.count,
+        folderCount: folderCountMap.get(u.id) ?? 0,
+        uniqueObjectCount: oAgg.count,
+      };
+    });
+  }
+
+  async adminCreateUser(input: {
+    email: string;
+    password: string;
+    role: UserRole;
+    quotaBytes: number;
+  }): Promise<AdminUserSummary> {
+    const cleanEmail = input.email.trim().toLowerCase();
+    const { data, error } = await this.admin.auth.admin.createUser({
+      email: cleanEmail,
+      password: input.password,
+      email_confirm: true,
+    });
+    if (error || !data.user) {
+      throw new StorageDomainError('USER_CREATE_FAILED', error?.message ?? 'User creation failed', 400);
+    }
+
+    await this.admin.from('user_quotas').upsert(
+      {
+        user_id: data.user.id,
+        quota_bytes: input.quotaBytes,
+        used_bytes: 0,
+        role: input.role,
+        status: 'active',
+      },
+      { onConflict: 'user_id' }
+    );
+
+    return {
+      id: data.user.id,
+      email: data.user.email ?? cleanEmail,
+      role: input.role,
+      status: 'active',
+      createdAt: data.user.created_at,
+      lastSignInAt: null,
+      quotaBytes: input.quotaBytes,
+      usedBytes: 0,
+      logicalBytes: 0,
+      uniqueOriginalBytes: 0,
+      physicalStoredBytes: 0,
+      savingsPercent: 0,
+      fileCount: 0,
+      versionCount: 0,
+      folderCount: 0,
+      uniqueObjectCount: 0,
+    };
+  }
+
+  async adminUpdateUser(
+    targetUserId: string,
+    patch: { role?: UserRole; status?: UserStatus; quotaBytes?: number },
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<AdminUserSummary> {
+    await this.ensureUserQuota(targetUserId, defaultQuotaBytes);
+    const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (patch.role !== undefined) updates.role = patch.role;
+    if (patch.status !== undefined) updates.status = patch.status;
+    if (patch.quotaBytes !== undefined) {
+      if (patch.quotaBytes < 0 || !Number.isFinite(patch.quotaBytes)) {
+        throw new StorageDomainError('INVALID_QUOTA', 'Quota must be non-negative', 400);
+      }
+      updates.quota_bytes = Math.floor(patch.quotaBytes);
+    }
+
+    const { error } = await this.admin
+      .from('user_quotas')
+      .update(updates)
+      .eq('user_id', targetUserId);
+    if (error) {
+      throw new StorageDomainError('DB_ERROR', error.message, 500);
+    }
+
+    const users = await this.listAdminUsers(defaultQuotaBytes, adminEmails);
+    const updated = users.find((u) => u.id === targetUserId);
+    if (!updated) {
+      throw new StorageDomainError('USER_NOT_FOUND', 'User not found', 404);
+    }
+    return updated;
+  }
+
+  async adminReconcileUserStorage(
+    targetUserId: string,
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[]
+  ): Promise<{ user: AdminUserSummary; prunedObjects: number; removedPaths: string[] }> {
+    const [objsRes, versRes] = await Promise.all([
+      this.admin
+        .from('storage_objects')
+        .select('id, object_path, stored_bytes, state')
+        .eq('user_id', targetUserId),
+      this.admin.from('file_versions').select('object_id').eq('user_id', targetUserId),
+    ]);
+    if (objsRes.error) throw new StorageDomainError('DB_ERROR', objsRes.error.message, 500);
+    if (versRes.error) throw new StorageDomainError('DB_ERROR', versRes.error.message, 500);
+
+    const referencedIds = new Set((versRes.data ?? []).map((v) => String(v.object_id)));
+    const orphanIds: string[] = [];
+    const removedPaths: string[] = [];
+    let actualUsed = 0;
+
+    for (const o of objsRes.data ?? []) {
+      const id = String(o.id);
+      if (o.state !== 'ready' || !referencedIds.has(id)) {
+        orphanIds.push(id);
+        removedPaths.push(String(o.object_path));
+      } else {
+        actualUsed += Number(o.stored_bytes ?? 0);
+      }
+    }
+
+    if (orphanIds.length > 0) {
+      await this.admin.from('storage_objects').delete().in('id', orphanIds);
+    }
+    await this.admin
+      .from('user_quotas')
+      .update({ used_bytes: actualUsed, updated_at: new Date().toISOString() })
+      .eq('user_id', targetUserId);
+
+    const users = await this.listAdminUsers(defaultQuotaBytes, adminEmails);
+    const user = users.find((u) => u.id === targetUserId);
+    if (!user) throw new StorageDomainError('USER_NOT_FOUND', 'User not found', 404);
+    return { user, prunedObjects: orphanIds.length, removedPaths };
+  }
+
+  async adminDeleteUser(targetUserId: string): Promise<{ removedObjectPaths: string[] }> {
+    const { data: objs } = await this.admin
+      .from('storage_objects')
+      .select('object_path')
+      .eq('user_id', targetUserId);
+    const removedObjectPaths = (objs ?? []).map((o) => String(o.object_path));
+
+    await this.admin.from('files').delete().eq('user_id', targetUserId);
+    await this.admin.from('folders').delete().eq('user_id', targetUserId);
+    await this.admin.from('storage_objects').delete().eq('user_id', targetUserId);
+    await this.admin.from('benchmarks').delete().eq('user_id', targetUserId);
+    await this.admin.from('user_quotas').delete().eq('user_id', targetUserId);
+
+    const { error } = await this.admin.auth.admin.deleteUser(targetUserId);
+    if (error) {
+      throw new StorageDomainError('USER_DELETE_FAILED', error.message, 500);
+    }
+    return { removedObjectPaths };
+  }
+
+  async getAdminOverview(
+    defaultQuotaBytes: number,
+    adminEmails: readonly string[],
+    runtimeInfo: AdminPlatformOverview['runtimeInfo']
+  ): Promise<AdminPlatformOverview> {
+    const [users, objectsRes, benchRes] = await Promise.all([
+      this.listAdminUsers(defaultQuotaBytes, adminEmails),
+      this.admin.from('storage_objects').select('codec, original_bytes, stored_bytes').eq('state', 'ready'),
+      this.admin.from('benchmarks').select('*').order('created_at', { ascending: false }).limit(60),
+    ]);
+
+    const codecDistribution: AdminPlatformOverview['codecDistribution'] = {
+      HUFFMAN: { count: 0, originalBytes: 0, storedBytes: 0 },
+      LZW: { count: 0, originalBytes: 0, storedBytes: 0 },
+      RLE: { count: 0, originalBytes: 0, storedBytes: 0 },
+      STORE: { count: 0, originalBytes: 0, storedBytes: 0 },
+    };
+
+    for (const o of objectsRes.data ?? []) {
+      const codec = String(o.codec) as CodecName;
+      if (codecDistribution[codec]) {
+        codecDistribution[codec].count++;
+        codecDistribution[codec].originalBytes += Number(o.original_bytes ?? 0);
+        codecDistribution[codec].storedBytes += Number(o.stored_bytes ?? 0);
+      }
+    }
+
+    const recentBenchmarks: BenchmarkRecord[] = (benchRes.data ?? []).map((b: Record<string, unknown>) => ({
+      id: String(b.id),
+      userId: String(b.user_id),
+      fileId: b.file_id ? String(b.file_id) : null,
+      versionId: b.version_id ? String(b.version_id) : null,
+      algorithm: String(b.algorithm),
+      inputSize: Number(b.input_size),
+      outputBytes: Number(b.output_bytes),
+      durationMs: Number(b.duration_ms),
+      status: String(b.status) as 'SUCCESS' | 'FAILED',
+      errorMessage: b.error_message ? String(b.error_message) : null,
+      createdAt: String(b.created_at),
+    }));
+
+    const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
+    const failedBenchmarks24h = recentBenchmarks.filter(
+      (b) => b.status === 'FAILED' && Date.parse(b.createdAt) >= cutoff24h
+    ).length;
+
+    const totalQuotaBytes = users.reduce((s, u) => s + u.quotaBytes, 0);
+    const logicalBytes = users.reduce((s, u) => s + u.logicalBytes, 0);
+    const uniqueOriginalBytes = users.reduce((s, u) => s + u.uniqueOriginalBytes, 0);
+    const physicalStoredBytes = users.reduce((s, u) => s + u.physicalStoredBytes, 0);
+    const totalSavingsBytes = Math.max(0, logicalBytes - physicalStoredBytes);
+
+    return {
+      totalUsers: users.length,
+      activeUsers: users.filter((u) => u.status === 'active').length,
+      suspendedUsers: users.filter((u) => u.status === 'suspended').length,
+      adminUsers: users.filter((u) => u.role === 'admin').length,
+      totalFiles: users.reduce((s, u) => s + u.fileCount, 0),
+      totalVersions: users.reduce((s, u) => s + u.versionCount, 0),
+      totalFolders: users.reduce((s, u) => s + u.folderCount, 0),
+      totalUniqueObjects: users.reduce((s, u) => s + u.uniqueObjectCount, 0),
+      totalQuotaBytes,
+      logicalBytes,
+      uniqueOriginalBytes,
+      physicalStoredBytes,
+      totalSavingsBytes,
+      totalSavingsPercent: calcSavingsPercent(logicalBytes, physicalStoredBytes),
+      failedBenchmarks24h,
+      codecDistribution,
+      recentBenchmarks,
+      runtimeInfo,
+    };
+  }
+
+  async recordAdminAudit(input: {
+    adminUserId: string;
+    adminEmail: string;
+    action: string;
+    targetUserId?: string | null;
+    targetEmail?: string | null;
+    details?: string | null;
+  }): Promise<AdminAuditLogRecord> {
+    const { data, error } = await this.admin
+      .from('admin_audit_logs')
+      .insert({
+        admin_user_id: input.adminUserId,
+        admin_email: input.adminEmail,
+        action: input.action,
+        target_user_id: input.targetUserId ?? null,
+        target_email: input.targetEmail ?? null,
+        details: input.details ?? null,
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      return {
+        id: 'audit-unavailable',
+        adminUserId: input.adminUserId,
+        adminEmail: input.adminEmail,
+        action: input.action,
+        targetUserId: input.targetUserId ?? null,
+        targetEmail: input.targetEmail ?? null,
+        details: input.details ?? null,
+        createdAt: new Date().toISOString(),
+      };
+    }
+
+    return {
+      id: String(data.id),
+      adminUserId: String(data.admin_user_id),
+      adminEmail: String(data.admin_email),
+      action: String(data.action),
+      targetUserId: data.target_user_id ? String(data.target_user_id) : null,
+      targetEmail: data.target_email ? String(data.target_email) : null,
+      details: data.details ? String(data.details) : null,
+      createdAt: String(data.created_at),
+    };
+  }
+
+  async listAdminAuditLogs(limit = 50): Promise<AdminAuditLogRecord[]> {
+    const { data, error } = await this.admin
+      .from('admin_audit_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) return [];
+    return (data ?? []).map((r: Record<string, unknown>) => ({
+      id: String(r.id),
+      adminUserId: String(r.admin_user_id),
+      adminEmail: String(r.admin_email),
+      action: String(r.action),
+      targetUserId: r.target_user_id ? String(r.target_user_id) : null,
+      targetEmail: r.target_email ? String(r.target_email) : null,
+      details: r.details ? String(r.details) : null,
+      createdAt: String(r.created_at),
+    }));
   }
 }

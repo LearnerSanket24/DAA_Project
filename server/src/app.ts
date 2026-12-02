@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from './config.js';
 import { EngineRunner } from './engine/engineRunner.js';
-import { type AuthenticatedRequest, requireAuth } from './middleware/auth.js';
+import { type AuthenticatedRequest, requireAdmin, requireAuth } from './middleware/auth.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { createRateLimiter } from './middleware/rateLimit.js';
+import { createAdminRouter } from './routes/admin.js';
 import { createAnalyticsRouter } from './routes/analytics.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createFilesRouter } from './routes/files.js';
@@ -165,7 +166,8 @@ export function createApp(
   app.use('/api/auth', authLimiter, createAuthRouter(store.auth, store.repo, config));
 
   // 5. Protected owner-scoped API routes
-  const authGuard = requireAuth(store.auth);
+  const authGuard = requireAuth(store.auth, store.repo, config);
+  app.use('/api/admin', authGuard, requireAdmin, writeLimiter, createAdminRouter(store.repo, config));
   app.use('/api/files/:id/versions', authGuard, writeLimiter, createVersionsRouter(store.repo, engine, config));
   app.use('/api/files', authGuard, writeLimiter, createFilesRouter(store.repo, engine, config));
   app.use('/api/folders', authGuard, writeLimiter, createFoldersRouter(store.repo, engine, config));

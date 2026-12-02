@@ -1,4 +1,7 @@
 import type {
+  AdminAuditLogRecord,
+  AdminPlatformOverview,
+  AdminUserSummary,
   AnalyticsSummary,
   BenchmarkRecord,
   CodecName,
@@ -6,6 +9,8 @@ import type {
   FileVersionRecord,
   FolderRecord,
   LcsDiffResult,
+  UserRole,
+  UserStatus,
 } from '../../../shared/src/types.js';
 
 const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/+$/, '');
@@ -141,7 +146,7 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
 
     me: () =>
       request<{
-        user: { id: string; email: string };
+        user: { id: string; email: string; role: UserRole; status: UserStatus };
         quotaBytes: number;
         usedBytes: number;
         storageMode: string;
@@ -317,6 +322,43 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
       form.append('file', file);
       return downloadBinary('/api/lab/decompress', { method: 'POST', body: form });
     },
+
+    adminOverview: () => request<{ overview: AdminPlatformOverview }>('/api/admin/overview'),
+
+    adminListUsers: () => request<{ users: AdminUserSummary[] }>('/api/admin/users'),
+
+    adminCreateUser: (payload: {
+      email: string;
+      password: string;
+      role: UserRole;
+      quotaBytes: number;
+    }) =>
+      request<{ user: AdminUserSummary }>('/api/admin/users', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+
+    adminUpdateUser: (
+      userId: string,
+      patch: { role?: UserRole; status?: UserStatus; quotaBytes?: number }
+    ) =>
+      request<{ user: AdminUserSummary }>(`/api/admin/users/${userId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }),
+
+    adminReconcileUser: (userId: string) =>
+      request<{ user: AdminUserSummary; prunedObjects: number }>(
+        `/api/admin/users/${userId}/reconcile`,
+        { method: 'POST' }
+      ),
+
+    adminDeleteUser: (userId: string) =>
+      request<{ status: string; purgedObjects: number }>(`/api/admin/users/${userId}`, {
+        method: 'DELETE',
+      }),
+
+    adminAuditLogs: () => request<{ logs: AdminAuditLogRecord[] }>('/api/admin/audit-logs'),
   };
 }
 

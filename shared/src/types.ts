@@ -1,5 +1,8 @@
 export type CodecName = 'HUFFMAN' | 'LZW' | 'RLE' | 'STORE';
 
+export type UserRole = 'user' | 'admin';
+export type UserStatus = 'active' | 'suspended';
+
 export type DaaAlgorithmName =
   | 'HUFFMAN'
   | 'MERGE_SORT'
@@ -107,4 +110,66 @@ export interface AlgorithmMeasurement<T> {
   result: T;
   durationMs: number;
   inputSize: number;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  role: UserRole;
+  status: UserStatus;
+  createdAt: string;
+  lastSignInAt: string | null;
+  quotaBytes: number;
+  usedBytes: number;
+  logicalBytes: number;
+  uniqueOriginalBytes: number;
+  physicalStoredBytes: number;
+  savingsPercent: number;
+  fileCount: number;
+  versionCount: number;
+  folderCount: number;
+  uniqueObjectCount: number;
+}
+
+export interface AdminAuditLogRecord {
+  id: string;
+  adminUserId: string;
+  adminEmail: string;
+  action: string;
+  targetUserId: string | null;
+  targetEmail: string | null;
+  details: string | null;
+  createdAt: string;
+}
+
+export interface AdminPlatformOverview {
+  totalUsers: number;
+  activeUsers: number;
+  suspendedUsers: number;
+  adminUsers: number;
+  totalFiles: number;
+  totalVersions: number;
+  totalFolders: number;
+  totalUniqueObjects: number;
+  totalQuotaBytes: number;
+  logicalBytes: number;
+  uniqueOriginalBytes: number;
+  physicalStoredBytes: number;
+  totalSavingsBytes: number;
+  totalSavingsPercent: number;
+  failedBenchmarks24h: number;
+  codecDistribution: Record<CodecName, { count: number; originalBytes: number; storedBytes: number }>;
+  recentBenchmarks: BenchmarkRecord[];
+  runtimeInfo: {
+    storageMode: 'local' | 'supabase';
+    nodeVersion: string;
+    uptimeSeconds: number;
+    memoryRssBytes: number;
+    maxFileBytes: number;
+    defaultQuotaBytes: number;
+    maxFilesPerAccount: number;
+    maxFolderDepth: number;
+    maxEngineConcurrency: number;
+    engineTimeoutMs: number;
+  };
 }

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import type { AppConfig } from '../config.js';
 import { type AuthenticatedRequest, extractBearerToken, requireAuth } from '../middleware/auth.js';
-import type { AuthService, VaultRepository } from '../storage/types.js';
+import { type AuthService, StorageDomainError, type VaultRepository } from '../storage/types.js';
 
 export function createAuthRouter(
   auth: AuthService,
@@ -15,12 +15,19 @@ export function createAuthRouter(
       const { email, password } = req.body as { email?: string; password?: string };
       if (!email || !password) {
         res.status(400).json({
-          error: { code: 'MISSING_FIELDS', message: 'Email and password are required', requestId: (req as AuthenticatedRequest).requestId },
+          error: { code: 'MISSING_FIELDS', message: 'Email and password are required', requestId: req.requestId },
         });
         return;
       }
       const result = await auth.register(email, password);
-      await repo.ensureUserQuota(result.user.id, config.defaultQuotaBytes);
+      const meta = await repo.getUserAccountMeta(
+        result.user.id,
+        result.user.email,
+        config.defaultQuotaBytes,
+        config.adminEmails
+      );
+      result.user.role = meta.role;
+      result.user.status = meta.status;
       res.status(201).json(result);
     } catch (err) {
       next(err);
@@ -32,12 +39,26 @@ export function createAuthRouter(
       const { email, password } = req.body as { email?: string; password?: string };
       if (!email || !password) {
         res.status(400).json({
-          error: { code: 'MISSING_FIELDS', message: 'Email and password are required', requestId: (req as AuthenticatedRequest).requestId },
+          error: { code: 'MISSING_FIELDS', message: 'Email and password are required', requestId: req.requestId },
         });
         return;
       }
       const result = await auth.login(email, password);
-      await repo.ensureUserQuota(result.user.id, config.defaultQuotaBytes);
+      const meta = await repo.getUserAccountMeta(
+        result.user.id,
+        result.user.email,
+        config.defaultQuotaBytes,
+        config.adminEmails
+      );
+      if (meta.status === 'suspended') {
+        throw new StorageDomainError(
+          'ACCOUNT_SUSPENDED',
+          'This account has been suspended by a platform administrator',
+          403
+        );
+      }
+      result.user.role = meta.role;
+      result.user.status = meta.status;
       res.json(result);
     } catch (err) {
       next(err);
@@ -61,7 +82,7 @@ export function createAuthRouter(
       const { email } = req.body as { email?: string };
       if (!email) {
         res.status(400).json({
-          error: { code: 'MISSING_EMAIL', message: 'Email is required', requestId: (req as AuthenticatedRequest).requestId },
+          error: { code: 'MISSING_EMAIL', message: 'Email is required', requestId: req.requestId },
         });
         return;
       }
@@ -72,14 +93,23 @@ export function createAuthRouter(
     }
   });
 
-  router.get('/me', requireAuth(auth), async (req, res, next) => {
+  router.get('/me', requireAuth(auth, repo, config), async (req, res, next) => {
     try {
       const authReq = req as AuthenticatedRequest;
-      const quota = await repo.ensureUserQuota(authReq.user!.id, config.defaultQuotaBytes);
+      const meta = await repo.getUserAccountMeta(
+        authReq.user!.id,
+        authReq.user!.email,
+        config.defaultQuotaBytes,
+        config.adminEmails
+      );
       res.json({
-        user: authReq.user,
-        quotaBytes: quota.quotaBytes,
-        usedBytes: quota.usedBytes,
+        user: {
+          ...authReq.user!,
+          role: meta.role,
+          status: meta.status,
+        },
+        quotaBytes: meta.quotaBytes,
+        usedBytes: meta.usedBytes,
         storageMode: config.storageMode,
       });
     } catch (err) {
