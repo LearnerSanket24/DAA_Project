@@ -7,11 +7,12 @@ import {
 import { sortDriveFilesMeasured } from '../../../shared/src/algorithms/mergeSort.js';
 import type { SortDirection, SortField } from '../../../shared/src/types.js';
 import type { AppConfig } from '../config.js';
-import type { EngineRunner } from '../engine/engineRunner.js';
+import { EngineError, type EngineRunner } from '../engine/engineRunner.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { processUploadPipeline, restoreAndVerifyObject } from '../services/vaultService.js';
 import { StorageDomainError, type VaultRepository } from '../storage/types.js';
-import { buildContentDisposition, validateEntryName } from '../utils/pathSafety.js';
+import { logStructured } from '../utils/logger.js';
+import { buildContentDisposition, ValidationError, validateEntryName } from '../utils/pathSafety.js';
 
 export function createFilesRouter(
   repo: VaultRepository,
@@ -70,7 +71,7 @@ export function createFilesRouter(
 
       // Process multiple files independently (FR-02)
       const results: Array<{ file: unknown; version: unknown; deduplicated: boolean }> = [];
-      const errors: Array<{ filename: string; code: string; message: string }> = [];
+      const errors: Array<{ filename: string; code: string; message: string; statusCode: number }> = [];
 
       for (const f of uploadedFiles) {
         try {
@@ -90,14 +91,54 @@ export function createFilesRouter(
             deduplicated: committed.deduplicated,
           });
         } catch (err) {
-          const code = err instanceof StorageDomainError ? err.code : 'UPLOAD_FAILED';
-          const message = err instanceof Error ? err.message : 'Upload failed';
-          errors.push({ filename: f.originalname, code, message });
+          const isKnown =
+            err instanceof StorageDomainError ||
+            err instanceof EngineError ||
+            err instanceof ValidationError;
+          const statusCode = isKnown ? err.statusCode : 500;
+          const code = isKnown ? err.code : 'INTERNAL_ERROR';
+          const message =
+            statusCode >= 500
+              ? 'Server error while processing file upload'
+              : err instanceof Error
+                ? err.message
+                : 'Upload failed';
+
+          if (statusCode >= 500) {
+            logStructured({
+              level: 'error',
+              requestId: req.requestId,
+              event: 'multi_upload_item_failed',
+              code,
+              message: err instanceof Error ? err.message : 'Unknown error',
+            });
+          }
+          errors.push({ filename: f.originalname, code, message, statusCode });
         }
       }
 
-      const status = results.length > 0 ? 201 : 400;
-      res.status(status).json({ results, errors });
+      if (results.length > 0) {
+        res.status(201).json({
+          results,
+          errors: errors.map(({ filename, code, message }) => ({ filename, code, message })),
+        });
+        return;
+      }
+
+      const hasServerFailure = errors.some((e) => e.statusCode >= 500);
+      const failureStatus = hasServerFailure
+        ? errors.find((e) => e.statusCode >= 500)!.statusCode
+        : (errors[0]?.statusCode ?? 400);
+
+      res.status(failureStatus).json({
+        results,
+        errors: errors.map(({ filename, code, message }) => ({ filename, code, message })),
+        error: {
+          code: errors[0]?.code ?? 'UPLOAD_FAILED',
+          message: errors[0]?.message ?? 'Upload failed',
+          requestId: req.requestId,
+        },
+      });
     } catch (err) {
       next(err);
     }

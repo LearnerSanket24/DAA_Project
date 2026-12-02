@@ -180,8 +180,10 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
             } else {
               reject(
                 new ApiClientError(
-                  parsed?.error?.code ?? 'UPLOAD_FAILED',
-                  parsed?.error?.message ?? `Upload failed (${xhr.status})`,
+                  parsed?.error?.code ?? parsed?.errors?.[0]?.code ?? 'UPLOAD_FAILED',
+                  parsed?.error?.message ??
+                    parsed?.errors?.[0]?.message ??
+                    `Upload failed (${xhr.status})`,
                   xhr.status
                 )
               );

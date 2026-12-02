@@ -125,6 +125,15 @@ describe('Performance, Reliability & Security Verification (AT-05, AT-08, AT-09,
         .attach('files', Buffer.from('test content'), 'broken.txt');
       expect(up.status).toBe(500);
 
+      // Multi-file upload where all files hit internal engine failure must also return 500 (not 400)
+      const multiUp = await request(badInstance.app)
+        .post('/api/files/upload')
+        .set('Authorization', `Bearer ${badToken}`)
+        .attach('files', Buffer.from('test content 1'), 'broken1.txt')
+        .attach('files', Buffer.from('test content 2'), 'broken2.txt');
+      expect(multiUp.status).toBe(500);
+      expect(multiUp.body.error.code).toBe('ENGINE_FAILED');
+
       const list = await request(badInstance.app)
         .get('/api/files')
         .set('Authorization', `Bearer ${badToken}`);

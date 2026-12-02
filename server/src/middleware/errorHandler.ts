@@ -29,6 +29,17 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     err instanceof StorageDomainError ||
     err instanceof EngineError
   ) {
+    if (err.statusCode >= 500) {
+      logStructured({
+        level: 'error',
+        requestId,
+        event: 'domain_server_error',
+        method: req.method,
+        path: req.originalUrl,
+        code: err.code,
+        message: err.message,
+      });
+    }
     res.status(err.statusCode).json({
       error: {
         code: err.code,

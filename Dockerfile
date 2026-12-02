@@ -1,13 +1,17 @@
 # Unified Single-Service Multi-Stage Docker Build for SmartVault (Render)
 # Builds: C++17 Compression Engine + React/Vite Frontend + TypeScript Express API
 
-# Stage 1: Compile C++17 compression engine for Linux
+# Stage 1: Compile C++17 compression engine for Linux (static libstdc++ & libgcc)
 FROM gcc:13-bookworm AS engine-builder
 WORKDIR /build/engine
 COPY engine/ ./
 RUN mkdir -p bin && g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic \
-    src/main.cpp src/huffman.cpp src/lzw.cpp src/rle.cpp -o bin/smartvault-engine \
-    && strip bin/smartvault-engine
+    -static-libstdc++ -static-libgcc \
+    src/main.cpp src/huffman.cpp src/lzw.cpp src/rle.cpp \
+    -o bin/smartvault-engine \
+    && strip bin/smartvault-engine \
+    && ldd bin/smartvault-engine \
+    && ! ldd bin/smartvault-engine | grep -E "libstdc\+\+|libgcc_s"
 
 # Stage 2: Build React + Vite production frontend (same-origin /api requests)
 # Only public Supabase client values are accepted as build arguments; never SUPABASE_SERVICE_ROLE_KEY.
@@ -51,6 +55,16 @@ COPY --from=client-builder /app/client/dist /app/client/dist
 COPY --from=server-builder /app/server/package.json ./server/package.json
 COPY --from=server-builder /app/server/node_modules ./server/node_modules
 COPY --from=server-builder /app/server/dist ./server/dist
+
+# Verify engine executes cleanly inside final runtime image (glibc compatibility & round-trip)
+RUN set -e; \
+    printf 'SmartVault_Runtime_Verify_Payload_%.0s' $(seq 1 30) > /tmp/sv_verify.txt; \
+    /app/engine/bin/smartvault-engine analyze --in /tmp/sv_verify.txt >/dev/null; \
+    /app/engine/bin/smartvault-engine benchmark --in /tmp/sv_verify.txt >/dev/null; \
+    /app/engine/bin/smartvault-engine compress --codec huffman --in /tmp/sv_verify.txt --out /tmp/sv_verify.svlt >/dev/null; \
+    /app/engine/bin/smartvault-engine decompress --in /tmp/sv_verify.svlt --out /tmp/sv_restored.txt >/dev/null; \
+    cmp /tmp/sv_verify.txt /tmp/sv_restored.txt; \
+    rm -f /tmp/sv_verify.txt /tmp/sv_verify.svlt /tmp/sv_restored.txt
 
 RUN chown -R node:node /app
 USER node
