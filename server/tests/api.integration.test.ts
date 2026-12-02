@@ -317,10 +317,11 @@ describe('SmartVault API Integration & Acceptance Tests (AT-01..AT-09)', () => {
     expect(corruptedDl.status).toBe(500);
   });
 
-  it('Single-service SPA serving: serves frontend routes, isolates unmatched /api 404s, and allows Supabase CSP', async () => {
+  it('Single-service SPA serving: serves CSS/JS with Origin header, enforces same-origin API CORS, isolates /api 404s', async () => {
     const spaDir = path.join(tempDir, 'client-dist');
     await fs.mkdir(path.join(spaDir, 'assets'), { recursive: true });
     await fs.writeFile(path.join(spaDir, 'index.html'), '<!doctype html><html><body>SmartVault SPA</body></html>');
+    await fs.writeFile(path.join(spaDir, 'assets', 'app.css'), 'body { background: #f0f5fa; }');
     await fs.writeFile(path.join(spaDir, 'assets', 'app.js'), 'console.log("ok");');
 
     const spaInstance = createApp(
@@ -329,6 +330,7 @@ describe('SmartVault API Integration & Acceptance Tests (AT-01..AT-09)', () => {
         storageMode: 'local',
         localDataDir: path.join(tempDir, 'spa-data'),
         clientDistDir: spaDir,
+        allowedOrigins: ['http://localhost:5173'],
       })
     );
 
@@ -350,9 +352,47 @@ describe('SmartVault API Integration & Acceptance Tests (AT-01..AT-09)', () => {
         expect(res.headers['content-security-policy']).toContain('https://*.supabase.co');
       }
 
-      const asset = await request(spaInstance.app).get('/assets/app.js');
-      expect(asset.status).toBe(200);
-      expect(asset.headers['cache-control']).toContain('immutable');
+      // Vite <link crossorigin> and <script type="module" crossorigin> send Origin header on same-origin Render URL
+      const cssWithOrigin = await request(spaInstance.app)
+        .get('/assets/app.css')
+        .set('Host', 'smartvault-5wvk.onrender.com')
+        .set('Origin', 'https://smartvault-5wvk.onrender.com');
+      expect(cssWithOrigin.status).toBe(200);
+      expect(cssWithOrigin.headers['content-type']).toMatch(/text\/css/);
+
+      const cssNoOrigin = await request(spaInstance.app).get('/assets/app.css');
+      expect(cssNoOrigin.status).toBe(200);
+      expect(cssNoOrigin.headers['content-type']).toMatch(/text\/css/);
+
+      const jsAsset = await request(spaInstance.app)
+        .get('/assets/app.js')
+        .set('Host', 'smartvault-5wvk.onrender.com')
+        .set('Origin', 'https://smartvault-5wvk.onrender.com');
+      expect(jsAsset.status).toBe(200);
+      expect(jsAsset.headers['content-type']).toMatch(/javascript/);
+      expect(jsAsset.headers['cache-control']).toContain('immutable');
+
+      const missingAsset = await request(spaInstance.app).get('/assets/missing.css');
+      expect(missingAsset.status).toBe(404);
+
+      // Same-origin API POST works without ALLOWED_ORIGIN hardcoded to Render URL
+      const sameOriginApi = await request(spaInstance.app)
+        .post('/api/auth/register')
+        .set('Host', 'smartvault-5wvk.onrender.com')
+        .set('X-Forwarded-Proto', 'https')
+        .set('Origin', 'https://smartvault-5wvk.onrender.com')
+        .send({ email: 'render-user@example.com', password: 'password123' });
+      expect(sameOriginApi.status).toBe(201);
+
+      // Cross-origin untrusted API request is still blocked with 403 CORS_FORBIDDEN
+      const crossOriginApi = await request(spaInstance.app)
+        .post('/api/auth/register')
+        .set('Host', 'smartvault-5wvk.onrender.com')
+        .set('X-Forwarded-Proto', 'https')
+        .set('Origin', 'https://evil.example.com')
+        .send({ email: 'evil@example.com', password: 'password123' });
+      expect(crossOriginApi.status).toBe(403);
+      expect(crossOriginApi.body.error.code).toBe('CORS_FORBIDDEN');
     } finally {
       spaInstance.store.close?.();
     }

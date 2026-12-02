@@ -77,6 +77,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  if (process.env.RENDER_EXTERNAL_URL) {
+    allowedOrigins.push(process.env.RENDER_EXTERNAL_URL.trim().replace(/\/+$/, ''));
+  }
 
   return {
     port: Number(process.env.PORT ?? 4000),
