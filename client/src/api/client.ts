@@ -139,9 +139,45 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
     logout: () => request<{ status: string }>('/api/auth/logout', { method: 'POST' }),
 
     resetPassword: (email: string) =>
-      request<{ message: string }>('/api/auth/reset-password', {
+      request<{
+        message: string;
+        expiresInSeconds: number;
+        deliveryMode: 'email' | 'supabase' | 'dev_preview';
+        devOtp?: string;
+      }>('/api/auth/reset-password', {
         method: 'POST',
         body: JSON.stringify({ email }),
+      }),
+
+    forgotPassword: (email: string) =>
+      request<{
+        message: string;
+        expiresInSeconds: number;
+        deliveryMode: 'email' | 'supabase' | 'dev_preview';
+        devOtp?: string;
+      }>('/api/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }),
+
+    verifyResetOtp: (email: string, otp: string) =>
+      request<{ verified: boolean; resetToken: string; expiresInSeconds: number }>(
+        '/api/auth/verify-reset-otp',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email, otp }),
+        }
+      ),
+
+    confirmPasswordReset: (input: {
+      email: string;
+      newPassword: string;
+      resetToken?: string;
+      otp?: string;
+    }) =>
+      request<{ message: string }>('/api/auth/confirm-password-reset', {
+        method: 'POST',
+        body: JSON.stringify(input),
       }),
 
     me: () =>

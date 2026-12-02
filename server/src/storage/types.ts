@@ -78,11 +78,31 @@ export class StorageDomainError extends Error {
   }
 }
 
+export interface PasswordResetRequestResult {
+  message: string;
+  expiresInSeconds: number;
+  deliveryMode: 'email' | 'supabase' | 'dev_preview';
+  devOtp?: string;
+}
+
+export interface VerifyResetOtpResult {
+  verified: boolean;
+  resetToken: string;
+  expiresInSeconds: number;
+}
+
 export interface AuthService {
   register(email: string, password: string): Promise<{ user: AuthUser; accessToken: string }>;
   login(email: string, password: string): Promise<{ user: AuthUser; accessToken: string }>;
   logout(accessToken: string): Promise<void>;
-  requestPasswordReset(email: string): Promise<{ message: string }>;
+  requestPasswordReset(email: string): Promise<PasswordResetRequestResult>;
+  verifyPasswordResetOtp(email: string, otp: string): Promise<VerifyResetOtpResult>;
+  confirmPasswordReset(input: {
+    email: string;
+    newPassword: string;
+    resetToken?: string;
+    otp?: string;
+  }): Promise<{ message: string }>;
   verifyAccessToken(accessToken: string): Promise<AuthUser | null>;
 }
 

@@ -24,13 +24,14 @@ const LazyLanding = lazy(() =>
   import('./pages/Landing.js').then((mod) => ({ default: mod.Landing }))
 );
 
-type PublicRoute = 'landing' | 'signin' | 'signup';
+type PublicRoute = 'landing' | 'signin' | 'signup' | 'reset';
 
 function getRouteFromPath(): PublicRoute {
   if (typeof window === 'undefined') return 'landing';
   const p = window.location.pathname.toLowerCase();
   if (p === '/signin' || p === '/login') return 'signin';
   if (p === '/signup' || p === '/register') return 'signup';
+  if (p === '/forgot-password' || p === '/reset-password') return 'reset';
   return 'landing';
 }
 
@@ -143,7 +144,14 @@ export const App: React.FC = () => {
 
   const navigatePublic = useCallback((next: PublicRoute) => {
     setPublicRoute(next);
-    const targetPath = next === 'signin' ? '/signin' : next === 'signup' ? '/signup' : '/';
+    const targetPath =
+      next === 'signin'
+        ? '/signin'
+        : next === 'signup'
+          ? '/signup'
+          : next === 'reset'
+            ? '/forgot-password'
+            : '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
@@ -186,11 +194,13 @@ export const App: React.FC = () => {
   }
 
   if (!session) {
-    if (publicRoute === 'signin' || publicRoute === 'signup') {
+    if (publicRoute === 'signin' || publicRoute === 'signup' || publicRoute === 'reset') {
       return (
         <AuthView
           api={api}
-          initialMode={publicRoute === 'signup' ? 'register' : 'login'}
+          initialMode={
+            publicRoute === 'signup' ? 'register' : publicRoute === 'reset' ? 'reset' : 'login'
+          }
           onBackToHome={() => navigatePublic('landing')}
           onAuthenticated={handleAuthenticated}
         />

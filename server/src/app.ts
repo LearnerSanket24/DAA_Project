@@ -18,6 +18,7 @@ import { createVersionsRouter } from './routes/versions.js';
 import { createStore, type StoreBundle } from './storage/index.js';
 import { StorageDomainError } from './storage/types.js';
 import { createRequestId, logStructured } from './utils/logger.js';
+import type { OtpMailer } from './utils/mailer.js';
 
 export interface AppInstance {
   app: Express;
@@ -44,9 +45,9 @@ function isSameOriginRequest(req: Request, origin: string): boolean {
 
 export function createApp(
   config: AppConfig,
-  deps?: { store?: StoreBundle; engine?: EngineRunner }
+  deps?: { store?: StoreBundle; engine?: EngineRunner; mailer?: OtpMailer }
 ): AppInstance {
-  const store = deps?.store ?? createStore(config);
+  const store = deps?.store ?? createStore(config, deps?.mailer);
   const engine =
     deps?.engine ??
     new EngineRunner({

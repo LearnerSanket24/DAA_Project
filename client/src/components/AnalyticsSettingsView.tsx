@@ -2,8 +2,8 @@ import React, { useState } from 'react';
 import { LogOut, RefreshCw, KeyRound, Cpu } from 'lucide-react';
 import type { AnalyticsSummary } from '../../../shared/src/types.js';
 import type { SmartVaultApi } from '../api/client.js';
-import { isSupabaseConfigured, supabaseClient } from '../lib/supabase.js';
 import { formatBytes, formatDate } from '../utils/format.js';
+import { PasswordResetOtpFlow } from './PasswordResetOtpFlow.js';
 
 interface AnalyticsSettingsViewProps {
   api: SmartVaultApi;
@@ -67,23 +67,7 @@ export const AnalyticsSettingsView: React.FC<AnalyticsSettingsViewProps> = ({
 }) => {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  async function handleResetPassword() {
-    setError(null);
-    setNotice(null);
-    try {
-      if (isSupabaseConfigured && supabaseClient) {
-        const { error: sbErr } = await supabaseClient.auth.resetPasswordForEmail(userEmail);
-        if (sbErr) throw new Error(sbErr.message);
-        setNotice(`Password reset email initiated for ${userEmail}.`);
-      } else {
-        const res = await api.resetPassword(userEmail);
-        setNotice(res.message);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Password reset failed');
-    }
-  }
+  const [showOtpReset, setShowOtpReset] = useState(false);
 
   return (
     <div style={{ display: 'grid', gap: 18 }}>
@@ -250,28 +234,54 @@ export const AnalyticsSettingsView: React.FC<AnalyticsSettingsViewProps> = ({
       </div>
 
       {/* Account Settings */}
-      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
-        <div style={{ display: 'grid', gap: 4 }}>
-          <h3 style={{ margin: 0 }}>Account Settings</h3>
-          <div>
-            <span className="muted">Signed in as:</span>{' '}
-            <strong className="mono">{userEmail}</strong>
+      <div className="card" style={{ display: 'grid', gap: 16 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
+          <div style={{ display: 'grid', gap: 4 }}>
+            <h3 style={{ margin: 0 }}>Account Settings</h3>
+            <div>
+              <span className="muted">Signed in as:</span>{' '}
+              <strong className="mono">{userEmail}</strong>
+            </div>
+            <div>
+              <span className="muted">Configured quota:</span>{' '}
+              <strong className="mono">{formatBytes(analytics?.quotaBytes ?? 0)}</strong>{' '}
+              <span className="badge" style={{ marginLeft: 6 }}>mode: {storageMode}</span>
+            </div>
           </div>
-          <div>
-            <span className="muted">Configured quota:</span>{' '}
-            <strong className="mono">{formatBytes(analytics?.quotaBytes ?? 0)}</strong>{' '}
-            <span className="badge" style={{ marginLeft: 6 }}>mode: {storageMode}</span>
+
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setShowOtpReset((v) => !v);
+                setError(null);
+                setNotice(null);
+              }}
+            >
+              <KeyRound size={15} /> {showOtpReset ? 'Hide OTP Reset' : 'Reset Password via OTP'}
+            </button>
+            <button type="button" className="btn btn-danger" onClick={() => void onLogout()}>
+              <LogOut size={15} /> Sign Out
+            </button>
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          <button type="button" className="btn" onClick={handleResetPassword}>
-            <KeyRound size={15} /> Reset Password
-          </button>
-          <button type="button" className="btn btn-danger" onClick={() => void onLogout()}>
-            <LogOut size={15} /> Sign Out
-          </button>
-        </div>
+        {showOtpReset && (
+          <div style={{ paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+            <PasswordResetOtpFlow
+              api={api}
+              initialEmail={userEmail}
+              lockedEmail
+              onSuccess={(_email, message) => {
+                setShowOtpReset(false);
+                setError(null);
+                setNotice(message);
+              }}
+              onCancel={() => setShowOtpReset(false)}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

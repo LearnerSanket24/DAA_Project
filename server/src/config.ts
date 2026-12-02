@@ -56,6 +56,15 @@ export interface AppConfig {
   supabaseAnonKey: string;
   supabaseServiceRoleKey: string;
   supabaseBucket: string;
+  otpTtlSeconds: number;
+  otpResendCooldownSeconds: number;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpPass: string;
+  emailFrom: string;
+  resendApiKey: string;
 }
 
 function defaultEnginePath(): string {
@@ -87,9 +96,13 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const smtpPort = Number(process.env.SMTP_PORT ?? 587);
+  const smtpUser = process.env.SMTP_USER ?? '';
+
   return {
     port: Number(process.env.PORT ?? 4000),
-    nodeEnv: process.env.NODE_ENV ?? 'development',
+    nodeEnv,
     storageMode,
     allowedOrigins,
     enginePath: process.env.ENGINE_PATH ?? defaultEnginePath(),
@@ -109,6 +122,21 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     supabaseAnonKey,
     supabaseServiceRoleKey,
     supabaseBucket: process.env.SUPABASE_STORAGE_BUCKET ?? 'smartvault-objects',
+    otpTtlSeconds: Number(process.env.OTP_TTL_SECONDS ?? 600),
+    otpResendCooldownSeconds: Number(
+      process.env.OTP_RESEND_COOLDOWN_SECONDS ?? (nodeEnv === 'test' ? 0 : 30)
+    ),
+    smtpHost: process.env.SMTP_HOST ?? '',
+    smtpPort,
+    smtpSecure:
+      process.env.SMTP_SECURE !== undefined
+        ? process.env.SMTP_SECURE === 'true'
+        : smtpPort === 465,
+    smtpUser,
+    smtpPass: process.env.SMTP_PASS ?? '',
+    emailFrom:
+      process.env.EMAIL_FROM ?? process.env.SMTP_FROM ?? (smtpUser || 'SmartVault <no-reply@smartvault.app>'),
+    resendApiKey: process.env.RESEND_API_KEY ?? '',
     ...overrides,
   };
 }

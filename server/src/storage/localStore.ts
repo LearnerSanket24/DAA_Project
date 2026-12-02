@@ -17,15 +17,25 @@ import type {
   UserStatus,
 } from '../../../shared/src/types.js';
 import { buildFolderPathMapDfs } from '../algorithms/dfs.js';
+import type { OtpMailer } from '../utils/mailer.js';
+import {
+  evaluateOtpCheck,
+  generateSixDigitOtp,
+  hashOtp,
+  signResetToken,
+  verifyResetToken,
+} from '../utils/otp.js';
 import {
   type AuthService,
   type AuthUser,
   type CommitNewFileInput,
   type CommitNewVersionInput,
   type CommitResult,
+  type PasswordResetRequestResult,
   StorageDomainError,
   type StorageObjectRecord,
   type VaultRepository,
+  type VerifyResetOtpResult,
 } from './types.js';
 
 const require = createRequire(import.meta.url);
@@ -76,12 +86,27 @@ export class LocalStore implements VaultRepository, AuthService {
   private readonly db: DatabaseSync;
   private readonly blobsDir: string;
   private readonly revokedTokens = new Set<string>();
+  private readonly consumedResetJtis = new Set<string>();
+  private readonly mailer?: OtpMailer;
+  private readonly nodeEnv: string;
+  private readonly otpTtlSeconds: number;
+  private readonly otpResendCooldownSeconds: number;
 
   constructor(
     dataDir: string,
     private readonly authSecret: string,
-    private readonly defaultQuotaBytes: number
+    private readonly defaultQuotaBytes: number,
+    otpOptions?: {
+      mailer?: OtpMailer;
+      nodeEnv?: string;
+      otpTtlSeconds?: number;
+      otpResendCooldownSeconds?: number;
+    }
   ) {
+    this.mailer = otpOptions?.mailer;
+    this.nodeEnv = otpOptions?.nodeEnv ?? 'development';
+    this.otpTtlSeconds = otpOptions?.otpTtlSeconds ?? 600;
+    this.otpResendCooldownSeconds = otpOptions?.otpResendCooldownSeconds ?? 0;
     const DatabaseSyncCtor = loadSqliteDatabaseSync();
     const resolvedDir = path.resolve(dataDir);
     this.blobsDir = path.join(resolvedDir, 'objects');
@@ -182,12 +207,24 @@ export class LocalStore implements VaultRepository, AuthService {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS password_reset_otps (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        email TEXT NOT NULL COLLATE NOCASE,
+        otp_hash TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        used_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_folders_user_parent ON folders(user_id, parent_id);
       CREATE INDEX IF NOT EXISTS idx_files_user_folder ON files(user_id, folder_id);
       CREATE INDEX IF NOT EXISTS idx_versions_file ON file_versions(file_id, version_number);
       CREATE INDEX IF NOT EXISTS idx_versions_object ON file_versions(object_id);
       CREATE INDEX IF NOT EXISTS idx_benchmarks_user_time ON benchmarks(user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_logs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_password_reset_otps_email ON password_reset_otps(email, created_at DESC);
     `);
 
     // Backfill role/status columns on existing local SQLite databases
@@ -286,14 +323,211 @@ export class LocalStore implements VaultRepository, AuthService {
     }
   }
 
-  async requestPasswordReset(email: string): Promise<{ message: string }> {
+  async requestPasswordReset(email: string): Promise<PasswordResetRequestResult> {
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
     }
+
+    if (this.otpResendCooldownSeconds > 0) {
+      const latest = this.db
+        .prepare(
+          'SELECT created_at FROM password_reset_otps WHERE email = ? ORDER BY created_at DESC LIMIT 1'
+        )
+        .get(cleanEmail) as { created_at: string } | undefined;
+      if (latest) {
+        const elapsedSec = (Date.now() - new Date(latest.created_at).getTime()) / 1000;
+        if (elapsedSec < this.otpResendCooldownSeconds) {
+          const waitSec = Math.ceil(this.otpResendCooldownSeconds - elapsedSec);
+          throw new StorageDomainError(
+            'OTP_COOLDOWN',
+            `Please wait ${waitSec}s before requesting another OTP code`,
+            429
+          );
+        }
+      }
+    }
+
+    const userRow = this.db
+      .prepare('SELECT id, email FROM local_users WHERE email = ?')
+      .get(cleanEmail) as { id: string; email: string } | undefined;
+
+    const mailConfigured = Boolean(this.mailer?.isConfigured());
+    const genericMessage =
+      'If an account exists for this email, a 6-digit verification code has been sent.';
+
+    if (!userRow) {
+      return {
+        message: genericMessage,
+        expiresInSeconds: this.otpTtlSeconds,
+        deliveryMode: mailConfigured ? 'email' : 'dev_preview',
+      };
+    }
+
+    const otp = generateSixDigitOtp();
+    const otpHash = hashOtp(cleanEmail, otp, this.authSecret);
+    const ts = nowIso();
+    const expiresAt = new Date(Date.now() + this.otpTtlSeconds * 1000).toISOString();
+    const otpId = crypto.randomUUID();
+
+    this.db
+      .prepare('UPDATE password_reset_otps SET used_at = ? WHERE email = ? AND used_at IS NULL')
+      .run(ts, cleanEmail);
+    this.db
+      .prepare(
+        `INSERT INTO password_reset_otps (id, user_id, email, otp_hash, expires_at, attempts, used_at, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, NULL, ?)`
+      )
+      .run(otpId, userRow.id, cleanEmail, otpHash, expiresAt, ts);
+
+    if (mailConfigured && this.mailer) {
+      try {
+        await this.mailer.sendPasswordResetOtp({
+          to: cleanEmail,
+          otp,
+          expiresMinutes: Math.max(1, Math.round(this.otpTtlSeconds / 60)),
+        });
+      } catch (err) {
+        this.db.prepare('DELETE FROM password_reset_otps WHERE id = ?').run(otpId);
+        throw err;
+      }
+      return {
+        message: genericMessage,
+        expiresInSeconds: this.otpTtlSeconds,
+        deliveryMode: 'email',
+      };
+    }
+
+    if (this.nodeEnv === 'development') {
+      console.info(`[SmartVault Dev OTP] Password reset code for ${cleanEmail}: ${otp}`);
+    }
+
     return {
-      message:
-        'If an account exists for this email, password reset instructions have been processed.',
+      message: genericMessage,
+      expiresInSeconds: this.otpTtlSeconds,
+      deliveryMode: 'dev_preview',
+      ...(this.nodeEnv !== 'production' ? { devOtp: otp } : {}),
+    };
+  }
+
+  private consumeOtpRecord(cleanEmail: string, rawOtp: string): string {
+    const cleanOtp = rawOtp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      throw new StorageDomainError('INVALID_OTP_FORMAT', 'Please enter a valid 6-digit OTP code', 400);
+    }
+
+    const row = this.db
+      .prepare(
+        `SELECT id, user_id, otp_hash, expires_at, attempts
+         FROM password_reset_otps
+         WHERE email = ? AND used_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1`
+      )
+      .get(cleanEmail) as
+      | { id: string; user_id: string; otp_hash: string; expires_at: string; attempts: number }
+      | undefined;
+
+    if (!row) {
+      throw new StorageDomainError(
+        'INVALID_OR_EXPIRED_OTP',
+        'No active OTP found. Please request a new verification code.',
+        400
+      );
+    }
+
+    const ts = nowIso();
+    const check = evaluateOtpCheck({
+      email: cleanEmail,
+      otp: cleanOtp,
+      otpHash: row.otp_hash,
+      expiresAtMs: new Date(row.expires_at).getTime(),
+      attempts: row.attempts,
+      secret: this.authSecret,
+    });
+    if (!check.ok) {
+      this.db
+        .prepare('UPDATE password_reset_otps SET attempts = ?, used_at = COALESCE(?, used_at) WHERE id = ?')
+        .run(check.nextAttempts, check.invalidate ? ts : null, row.id);
+      throw new StorageDomainError(check.code, check.message, check.statusCode);
+    }
+
+    this.db.prepare('UPDATE password_reset_otps SET used_at = ? WHERE id = ?').run(ts, row.id);
+    return row.user_id;
+  }
+
+  async verifyPasswordResetOtp(email: string, otp: string): Promise<VerifyResetOtpResult> {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
+    }
+    const userId = this.consumeOtpRecord(cleanEmail, otp);
+    const resetToken = signResetToken({
+      userId,
+      email: cleanEmail,
+      secret: this.authSecret,
+      ttlSeconds: this.otpTtlSeconds,
+    });
+    return {
+      verified: true,
+      resetToken,
+      expiresInSeconds: this.otpTtlSeconds,
+    };
+  }
+
+  async confirmPasswordReset(input: {
+    email: string;
+    newPassword: string;
+    resetToken?: string;
+    otp?: string;
+  }): Promise<{ message: string }> {
+    const cleanEmail = input.email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
+    }
+    if (input.newPassword.length < 6) {
+      throw new StorageDomainError('WEAK_PASSWORD', 'Password must be at least 6 characters', 400);
+    }
+
+    let userId: string;
+    if (input.resetToken) {
+      const verified = verifyResetToken(
+        input.resetToken,
+        cleanEmail,
+        this.authSecret,
+        this.consumedResetJtis
+      );
+      if (!verified) {
+        throw new StorageDomainError(
+          'INVALID_OR_EXPIRED_RESET_TOKEN',
+          'Password reset session expired or already used. Please request a new OTP.',
+          400
+        );
+      }
+      this.consumedResetJtis.add(verified.jti);
+      userId = verified.userId;
+    } else if (input.otp) {
+      userId = this.consumeOtpRecord(cleanEmail, input.otp);
+    } else {
+      throw new StorageDomainError(
+        'MISSING_VERIFICATION',
+        'Either a verified resetToken or 6-digit OTP code is required',
+        400
+      );
+    }
+
+    const updated = this.db
+      .prepare('UPDATE local_users SET password_hash = ? WHERE id = ?')
+      .run(hashPassword(input.newPassword), userId);
+    if (Number(updated.changes) === 0) {
+      throw new StorageDomainError('USER_NOT_FOUND', 'User account not found', 404);
+    }
+    this.db
+      .prepare('UPDATE password_reset_otps SET used_at = ? WHERE email = ? AND used_at IS NULL')
+      .run(nowIso(), cleanEmail);
+
+    return {
+      message: 'Password updated successfully. You can now sign in with your new password.',
     };
   }
 

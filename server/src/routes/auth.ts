@@ -77,7 +77,11 @@ export function createAuthRouter(
     }
   });
 
-  router.post('/reset-password', async (req, res, next) => {
+  const handleForgotPassword = async (
+    req: Parameters<Parameters<typeof router.post>[1]>[0],
+    res: Parameters<Parameters<typeof router.post>[1]>[1],
+    next: Parameters<Parameters<typeof router.post>[1]>[2]
+  ) => {
     try {
       const { email } = req.body as { email?: string };
       if (!email) {
@@ -87,6 +91,59 @@ export function createAuthRouter(
         return;
       }
       const result = await auth.requestPasswordReset(email);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  router.post('/reset-password', handleForgotPassword);
+  router.post('/forgot-password', handleForgotPassword);
+
+  router.post('/verify-reset-otp', async (req, res, next) => {
+    try {
+      const { email, otp } = req.body as { email?: string; otp?: string };
+      if (!email || !otp) {
+        res.status(400).json({
+          error: {
+            code: 'MISSING_FIELDS',
+            message: 'Email and 6-digit OTP code are required',
+            requestId: req.requestId,
+          },
+        });
+        return;
+      }
+      const result = await auth.verifyPasswordResetOtp(email, otp);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/confirm-password-reset', async (req, res, next) => {
+    try {
+      const { email, newPassword, resetToken, otp } = req.body as {
+        email?: string;
+        newPassword?: string;
+        resetToken?: string;
+        otp?: string;
+      };
+      if (!email || !newPassword) {
+        res.status(400).json({
+          error: {
+            code: 'MISSING_FIELDS',
+            message: 'Email and new password are required',
+            requestId: req.requestId,
+          },
+        });
+        return;
+      }
+      const result = await auth.confirmPasswordReset({
+        email,
+        newPassword,
+        resetToken,
+        otp,
+      });
       res.json(result);
     } catch (err) {
       next(err);

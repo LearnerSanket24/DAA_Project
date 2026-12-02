@@ -12,16 +12,27 @@ import type {
   UserRole,
   UserStatus,
 } from '../../../shared/src/types.js';
+import crypto from 'node:crypto';
 import { buildFolderPathMapDfs } from '../algorithms/dfs.js';
+import type { OtpMailer } from '../utils/mailer.js';
+import {
+  evaluateOtpCheck,
+  generateSixDigitOtp,
+  hashOtp,
+  signResetToken,
+  verifyResetToken,
+} from '../utils/otp.js';
 import {
   type AuthService,
   type AuthUser,
   type CommitNewFileInput,
   type CommitNewVersionInput,
   type CommitResult,
+  type PasswordResetRequestResult,
   StorageDomainError,
   type StorageObjectRecord,
   type VaultRepository,
+  type VerifyResetOtpResult,
 } from './types.js';
 
 function calcSavingsPercent(originalBytes: number, storedBytes: number): number {
@@ -32,12 +43,29 @@ function calcSavingsPercent(originalBytes: number, storedBytes: number): number 
 export class SupabaseStore implements VaultRepository, AuthService {
   private readonly admin: SupabaseClient;
   private readonly publicClient: SupabaseClient;
+  private readonly authSecret: string;
+  private readonly mailer?: OtpMailer;
+  private readonly otpTtlSeconds: number;
+  private readonly otpResendCooldownSeconds: number;
+  private readonly consumedResetJtis = new Set<string>();
+  private readonly cooldownByEmail = new Map<string, number>();
+  private readonly fallbackOtps = new Map<
+    string,
+    { id: string; userId: string; otpHash: string; expiresAt: number; attempts: number; used: boolean }
+  >();
 
   constructor(
     supabaseUrl: string,
     supabaseAnonKey: string,
     supabaseServiceRoleKey: string,
-    private readonly bucketName: string
+    private readonly bucketName: string,
+    otpOptions?: {
+      authSecret?: string;
+      mailer?: OtpMailer;
+      nodeEnv?: string;
+      otpTtlSeconds?: number;
+      otpResendCooldownSeconds?: number;
+    }
   ) {
     this.admin = createClient(supabaseUrl, supabaseServiceRoleKey, {
       auth: { autoRefreshToken: false, persistSession: false },
@@ -45,6 +73,10 @@ export class SupabaseStore implements VaultRepository, AuthService {
     this.publicClient = createClient(supabaseUrl, supabaseAnonKey || supabaseServiceRoleKey, {
       auth: { autoRefreshToken: false, persistSession: false },
     });
+    this.authSecret = otpOptions?.authSecret || supabaseServiceRoleKey;
+    this.mailer = otpOptions?.mailer;
+    this.otpTtlSeconds = otpOptions?.otpTtlSeconds ?? 600;
+    this.otpResendCooldownSeconds = otpOptions?.otpResendCooldownSeconds ?? 30;
   }
 
   async register(email: string, password: string): Promise<{ user: AuthUser; accessToken: string }> {
@@ -88,12 +120,313 @@ export class SupabaseStore implements VaultRepository, AuthService {
     // Client clears session; server remains stateless for Supabase JWTs
   }
 
-  async requestPasswordReset(email: string): Promise<{ message: string }> {
-    const { error } = await this.publicClient.auth.resetPasswordForEmail(email);
-    if (error) {
-      throw new StorageDomainError('RESET_FAILED', error.message, 400);
+  private async findSupabaseUserByEmail(cleanEmail: string): Promise<{ id: string; email: string } | null> {
+    let page = 1;
+    const perPage = 200;
+    while (page <= 10) {
+      const { data, error } = await this.admin.auth.admin.listUsers({ page, perPage });
+      if (error) return null;
+      const users = data?.users ?? [];
+      const match = users.find((u) => (u.email ?? '').toLowerCase() === cleanEmail);
+      if (match) return { id: match.id, email: match.email ?? cleanEmail };
+      if (users.length < perPage) break;
+      page += 1;
     }
-    return { message: 'Password reset instructions sent if the account exists.' };
+    return null;
+  }
+
+  private async storeSupabaseOtpRecord(
+    userId: string,
+    cleanEmail: string,
+    otpHash: string,
+    expiresAtIso: string
+  ): Promise<{ id: string; inMemory: boolean }> {
+    const now = new Date().toISOString();
+    const { error: clearErr } = await this.admin
+      .from('password_reset_otps')
+      .update({ used_at: now })
+      .eq('email', cleanEmail)
+      .is('used_at', null);
+
+    if (!clearErr) {
+      const { data, error: insErr } = await this.admin
+        .from('password_reset_otps')
+        .insert({
+          user_id: userId,
+          email: cleanEmail,
+          otp_hash: otpHash,
+          expires_at: expiresAtIso,
+          attempts: 0,
+        })
+        .select('id')
+        .single();
+      if (!insErr && data?.id) {
+        return { id: String(data.id), inMemory: false };
+      }
+    }
+
+    const memId = crypto.randomUUID();
+    this.fallbackOtps.set(cleanEmail, {
+      id: memId,
+      userId,
+      otpHash,
+      expiresAt: new Date(expiresAtIso).getTime(),
+      attempts: 0,
+      used: false,
+    });
+    return { id: memId, inMemory: true };
+  }
+
+  private async verifyBackendOtpForSupabase(cleanEmail: string, cleanOtp: string): Promise<string | null> {
+    const { data: rows, error } = await this.admin
+      .from('password_reset_otps')
+      .select('id, user_id, otp_hash, expires_at, attempts')
+      .eq('email', cleanEmail)
+      .is('used_at', null)
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    if (!error && rows && rows.length > 0) {
+      const row = rows[0] as {
+        id: string;
+        user_id: string;
+        otp_hash: string;
+        expires_at: string;
+        attempts: number;
+      };
+      const ts = new Date().toISOString();
+      const check = evaluateOtpCheck({
+        email: cleanEmail,
+        otp: cleanOtp,
+        otpHash: row.otp_hash,
+        expiresAtMs: new Date(row.expires_at).getTime(),
+        attempts: Number(row.attempts),
+        secret: this.authSecret,
+      });
+      if (!check.ok) {
+        await this.admin
+          .from('password_reset_otps')
+          .update({
+            attempts: check.nextAttempts,
+            ...(check.invalidate ? { used_at: ts } : {}),
+          })
+          .eq('id', row.id);
+        throw new StorageDomainError(check.code, check.message, check.statusCode);
+      }
+      await this.admin.from('password_reset_otps').update({ used_at: ts }).eq('id', row.id);
+      return String(row.user_id);
+    }
+
+    const mem = this.fallbackOtps.get(cleanEmail);
+    if (mem && !mem.used) {
+      const check = evaluateOtpCheck({
+        email: cleanEmail,
+        otp: cleanOtp,
+        otpHash: mem.otpHash,
+        expiresAtMs: mem.expiresAt,
+        attempts: mem.attempts,
+        secret: this.authSecret,
+      });
+      if (!check.ok) {
+        mem.attempts = check.nextAttempts;
+        if (check.invalidate) mem.used = true;
+        throw new StorageDomainError(check.code, check.message, check.statusCode);
+      }
+      mem.used = true;
+      return mem.userId;
+    }
+
+    return null;
+  }
+
+  async requestPasswordReset(email: string): Promise<PasswordResetRequestResult> {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
+    }
+
+    if (this.otpResendCooldownSeconds > 0) {
+      const lastSentAt = this.cooldownByEmail.get(cleanEmail);
+      if (lastSentAt) {
+        const elapsedSec = (Date.now() - lastSentAt) / 1000;
+        if (elapsedSec < this.otpResendCooldownSeconds) {
+          const waitSec = Math.ceil(this.otpResendCooldownSeconds - elapsedSec);
+          throw new StorageDomainError(
+            'OTP_COOLDOWN',
+            `Please wait ${waitSec}s before requesting another OTP code`,
+            429
+          );
+        }
+      }
+    }
+
+    const genericMessage =
+      'If an account exists for this email, a 6-digit verification code has been sent.';
+
+    if (this.mailer?.isConfigured()) {
+      const user = await this.findSupabaseUserByEmail(cleanEmail);
+      this.cooldownByEmail.set(cleanEmail, Date.now());
+      if (!user) {
+        return {
+          message: genericMessage,
+          expiresInSeconds: this.otpTtlSeconds,
+          deliveryMode: 'email',
+        };
+      }
+      const otp = generateSixDigitOtp();
+      const otpHash = hashOtp(cleanEmail, otp, this.authSecret);
+      const expiresAtIso = new Date(Date.now() + this.otpTtlSeconds * 1000).toISOString();
+      const stored = await this.storeSupabaseOtpRecord(user.id, cleanEmail, otpHash, expiresAtIso);
+      try {
+        await this.mailer.sendPasswordResetOtp({
+          to: cleanEmail,
+          otp,
+          expiresMinutes: Math.max(1, Math.round(this.otpTtlSeconds / 60)),
+        });
+      } catch (err) {
+        if (stored.inMemory) {
+          this.fallbackOtps.delete(cleanEmail);
+        } else {
+          await this.admin.from('password_reset_otps').delete().eq('id', stored.id);
+        }
+        throw err;
+      }
+      return {
+        message: genericMessage,
+        expiresInSeconds: this.otpTtlSeconds,
+        deliveryMode: 'email',
+      };
+    }
+
+    const { error } = await this.publicClient.auth.resetPasswordForEmail(cleanEmail);
+    if (error) {
+      const isRateLimit =
+        error.status === 429 || error.message.toLowerCase().includes('rate limit');
+      throw new StorageDomainError(
+        isRateLimit ? 'OTP_RATE_LIMITED' : 'RESET_FAILED',
+        isRateLimit
+          ? 'Email rate limit reached on Supabase Auth. Please wait a few minutes or configure SMTP_HOST / RESEND_API_KEY.'
+          : error.message,
+        isRateLimit ? 429 : 400
+      );
+    }
+    this.cooldownByEmail.set(cleanEmail, Date.now());
+    return {
+      message: 'If an account exists for this email, a verification code has been sent via Supabase Auth.',
+      expiresInSeconds: this.otpTtlSeconds,
+      deliveryMode: 'supabase',
+    };
+  }
+
+  async verifyPasswordResetOtp(email: string, otp: string): Promise<VerifyResetOtpResult> {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otp.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
+    }
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      throw new StorageDomainError('INVALID_OTP_FORMAT', 'Please enter a valid 6-digit OTP code', 400);
+    }
+
+    let userId = await this.verifyBackendOtpForSupabase(cleanEmail, cleanOtp);
+    if (!userId && !this.mailer?.isConfigured()) {
+      const { data, error } = await this.publicClient.auth.verifyOtp({
+        email: cleanEmail,
+        token: cleanOtp,
+        type: 'recovery',
+      });
+      if (error || !data.user) {
+        throw new StorageDomainError(
+          'INVALID_OR_EXPIRED_OTP',
+          error?.message ?? 'Invalid or expired 6-digit verification code.',
+          400
+        );
+      }
+      userId = data.user.id;
+    }
+
+    if (!userId) {
+      throw new StorageDomainError(
+        'INVALID_OR_EXPIRED_OTP',
+        'No active OTP found. Please request a new verification code.',
+        400
+      );
+    }
+
+    const resetToken = signResetToken({
+      userId,
+      email: cleanEmail,
+      secret: this.authSecret,
+      ttlSeconds: this.otpTtlSeconds,
+    });
+    return {
+      verified: true,
+      resetToken,
+      expiresInSeconds: this.otpTtlSeconds,
+    };
+  }
+
+  async confirmPasswordReset(input: {
+    email: string;
+    newPassword: string;
+    resetToken?: string;
+    otp?: string;
+  }): Promise<{ message: string }> {
+    const cleanEmail = input.email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
+    }
+    if (input.newPassword.length < 6) {
+      throw new StorageDomainError('WEAK_PASSWORD', 'Password must be at least 6 characters', 400);
+    }
+
+    let userId: string | null = null;
+    if (input.resetToken) {
+      const verified = verifyResetToken(
+        input.resetToken,
+        cleanEmail,
+        this.authSecret,
+        this.consumedResetJtis
+      );
+      if (!verified) {
+        throw new StorageDomainError(
+          'INVALID_OR_EXPIRED_RESET_TOKEN',
+          'Password reset session expired or already used. Please request a new OTP.',
+          400
+        );
+      }
+      this.consumedResetJtis.add(verified.jti);
+      userId = verified.userId;
+    } else if (input.otp) {
+      const verified = await this.verifyPasswordResetOtp(cleanEmail, input.otp);
+      const claims = verifyResetToken(
+        verified.resetToken,
+        cleanEmail,
+        this.authSecret,
+        this.consumedResetJtis
+      );
+      if (!claims) {
+        throw new StorageDomainError('INVALID_OR_EXPIRED_OTP', 'OTP verification failed', 400);
+      }
+      this.consumedResetJtis.add(claims.jti);
+      userId = claims.userId;
+    } else {
+      throw new StorageDomainError(
+        'MISSING_VERIFICATION',
+        'Either a verified resetToken or 6-digit OTP code is required',
+        400
+      );
+    }
+
+    const { error } = await this.admin.auth.admin.updateUserById(userId, {
+      password: input.newPassword,
+    });
+    if (error) {
+      throw new StorageDomainError('PASSWORD_UPDATE_FAILED', error.message, 400);
+    }
+    return {
+      message: 'Password updated successfully. You can now sign in with your new password.',
+    };
   }
 
   async verifyAccessToken(accessToken: string): Promise<AuthUser | null> {

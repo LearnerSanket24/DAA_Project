@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck, Cpu, HardDrive, GitCompare, ArrowLeft, Cloud } from 'lucide-react';
+import { ShieldCheck, Cpu, HardDrive, GitCompare, ArrowLeft, Cloud, Eye, EyeOff } from 'lucide-react';
 import type { AuthSession, SmartVaultApi } from '../api/client.js';
 import { isSupabaseConfigured, supabaseClient } from '../lib/supabase.js';
 import { AmbientCityBackdrop } from './landing/AmbientCityBackdrop.js';
+import { PasswordResetOtpFlow } from './PasswordResetOtpFlow.js';
 
 interface AuthViewProps {
   api: SmartVaultApi;
@@ -24,6 +25,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   }, [initialMode]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -76,10 +78,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
           setMode('login');
           return;
         }
-        const { error: resetErr } = await supabaseClient.auth.resetPasswordForEmail(email.trim());
-        if (resetErr) throw new Error(resetErr.message);
-        setNotice('Password reset instructions have been sent if the account exists.');
-        return;
       }
 
       if (mode === 'login') {
@@ -88,9 +86,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
       } else if (mode === 'register') {
         const session = await api.register(email.trim(), password);
         onAuthenticated(session);
-      } else {
-        const res = await api.resetPassword(email.trim());
-        setNotice(res.message);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication request failed');
@@ -219,9 +214,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
               onClick={() => {
                 setMode('reset');
                 setError(null);
+                setNotice(null);
               }}
             >
-              Reset
+              Forgot / OTP
             </button>
           </div>
 
@@ -236,46 +232,105 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 14 }}>
-            <label style={{ display: 'grid', gap: 6 }}>
-              <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Email</span>
-              <input
-                className="input"
-                type="email"
-                required
-                autoComplete="email"
-                placeholder="you@example.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-              />
-            </label>
-
-            {mode !== 'reset' && (
+          {mode === 'reset' ? (
+            <PasswordResetOtpFlow
+              api={api}
+              initialEmail={email}
+              onSuccess={(resetEmail, message) => {
+                setEmail(resetEmail);
+                setPassword('');
+                setError(null);
+                setNotice(message);
+                setMode('login');
+              }}
+              onCancel={() => {
+                setMode('login');
+                setError(null);
+              }}
+            />
+          ) : (
+            <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 14 }}>
               <label style={{ display: 'grid', gap: 6 }}>
-                <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Password</span>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Email</span>
                 <input
                   className="input"
-                  type="password"
+                  type="email"
                   required
-                  minLength={6}
-                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  placeholder="At least 6 characters"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="email"
+                  placeholder="you@example.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
                 />
               </label>
-            )}
 
-            <button type="submit" className="btn btn-primary" disabled={loading} style={{ marginTop: 4 }}>
-              {loading
-                ? 'Please wait...'
-                : mode === 'login'
-                  ? 'Sign In to SmartVault'
-                  : mode === 'register'
-                    ? 'Create Account'
-                    : 'Send Password Reset'}
-            </button>
-          </form>
+              <label style={{ display: 'grid', gap: 6 }}>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Password</span>
+                <div style={{ position: 'relative' }}>
+                  <input
+                    className="input"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                    placeholder="At least 6 characters"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    style={{ paddingRight: 40 }}
+                  />
+                  <button
+                    type="button"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setShowPassword((v) => !v)}
+                    style={{
+                      position: 'absolute',
+                      right: 10,
+                      top: '50%',
+                      transform: 'translateY(-50%)',
+                      background: 'none',
+                      border: 'none',
+                      cursor: 'pointer',
+                      color: 'var(--text-muted)',
+                      display: 'flex',
+                    }}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </label>
+
+              {mode === 'login' && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: -4 }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('reset');
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      cursor: 'pointer',
+                      color: 'var(--accent)',
+                      fontSize: '0.83rem',
+                      fontWeight: 500,
+                    }}
+                  >
+                    Forgot password? Reset via OTP
+                  </button>
+                </div>
+              )}
+
+              <button type="submit" className="btn btn-primary" disabled={loading} style={{ marginTop: 4 }}>
+                {loading
+                  ? 'Please wait...'
+                  : mode === 'login'
+                    ? 'Sign In to SmartVault'
+                    : 'Create Account'}
+              </button>
+            </form>
+          )}
         </div>
       </div>
     </div>
