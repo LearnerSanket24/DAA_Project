@@ -96,9 +96,16 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
-  const nodeEnv = process.env.NODE_ENV ?? 'development';
-  const smtpPort = Number(process.env.SMTP_PORT ?? 587);
-  const smtpUser = process.env.SMTP_USER ?? '';
+  const nodeEnv = process.env.NODE_ENV || 'development';
+  const smtpPort = Number(process.env.SMTP_PORT || 587) || 587;
+  const smtpUser = (process.env.SMTP_USER ?? '').trim();
+  const smtpSecureEnv = (process.env.SMTP_SECURE ?? '').trim();
+  const emailFrom = (
+    process.env.EMAIL_FROM ||
+    process.env.SMTP_FROM ||
+    smtpUser ||
+    'SmartVault <no-reply@smartvault.app>'
+  ).trim();
 
   return {
     port: Number(process.env.PORT ?? 4000),
@@ -122,21 +129,21 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     supabaseAnonKey,
     supabaseServiceRoleKey,
     supabaseBucket: process.env.SUPABASE_STORAGE_BUCKET ?? 'smartvault-objects',
-    otpTtlSeconds: Number(process.env.OTP_TTL_SECONDS ?? 600),
-    otpResendCooldownSeconds: Number(
-      process.env.OTP_RESEND_COOLDOWN_SECONDS ?? (nodeEnv === 'test' ? 0 : 30)
-    ),
-    smtpHost: process.env.SMTP_HOST ?? '',
+    otpTtlSeconds: Number(process.env.OTP_TTL_SECONDS || 600) || 600,
+    otpResendCooldownSeconds:
+      process.env.OTP_RESEND_COOLDOWN_SECONDS !== undefined &&
+      process.env.OTP_RESEND_COOLDOWN_SECONDS.trim() !== ''
+        ? Number(process.env.OTP_RESEND_COOLDOWN_SECONDS)
+        : nodeEnv === 'test'
+          ? 0
+          : 30,
+    smtpHost: (process.env.SMTP_HOST ?? '').trim(),
     smtpPort,
-    smtpSecure:
-      process.env.SMTP_SECURE !== undefined
-        ? process.env.SMTP_SECURE === 'true'
-        : smtpPort === 465,
+    smtpSecure: smtpSecureEnv ? smtpSecureEnv === 'true' : smtpPort === 465,
     smtpUser,
     smtpPass: process.env.SMTP_PASS ?? '',
-    emailFrom:
-      process.env.EMAIL_FROM ?? process.env.SMTP_FROM ?? (smtpUser || 'SmartVault <no-reply@smartvault.app>'),
-    resendApiKey: process.env.RESEND_API_KEY ?? '',
+    emailFrom,
+    resendApiKey: (process.env.RESEND_API_KEY ?? '').trim(),
     ...overrides,
   };
 }

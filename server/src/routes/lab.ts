@@ -4,7 +4,13 @@ import type { AppConfig } from '../config.js';
 import type { EngineRunner } from '../engine/engineRunner.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import type { VaultRepository } from '../storage/types.js';
-import { buildContentDisposition } from '../utils/pathSafety.js';
+import { buildContentDisposition, validateEntryName } from '../utils/pathSafety.js';
+import {
+  attachSvltFilename,
+  extractSvltFilename,
+  inferExtensionFromBytes,
+  wrapStoreSvltContainer,
+} from '../utils/svltContainer.js';
 
 export function createLabRouter(
   repo: VaultRepository,
@@ -76,6 +82,7 @@ export function createLabRouter(
         ? rawCodec
         : 'auto') as 'auto' | 'huffman' | 'lzw' | 'rle' | 'store';
 
+      const cleanOriginalName = validateEntryName(req.file.originalname, 'file');
       const result = await engine.compress(req.file.buffer, codec);
       if (codec === 'huffman' || result.selectedCodec === 'HUFFMAN') {
         await repo
@@ -90,16 +97,26 @@ export function createLabRouter(
           .catch(() => undefined);
       }
 
-      const ext = result.selectedCodec === 'STORE' ? '' : '.svlt';
+      const rawSvlt =
+        result.selectedCodec === 'STORE'
+          ? wrapStoreSvltContainer(result.outputBuffer)
+          : result.outputBuffer;
+      const downloadBuffer = attachSvltFilename(rawSvlt, cleanOriginalName);
+      const downloadName = `${cleanOriginalName}.svlt`;
+
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('X-SmartVault-Codec', result.selectedCodec);
       res.setHeader('X-SmartVault-Original-Bytes', String(result.originalBytes));
       res.setHeader('X-SmartVault-Stored-Bytes', String(result.storedBytes));
       res.setHeader('X-SmartVault-Duration-Ms', String(result.durationMs));
-      res.setHeader('Access-Control-Expose-Headers', 'X-SmartVault-Codec, X-SmartVault-Original-Bytes, X-SmartVault-Stored-Bytes, X-SmartVault-Duration-Ms, Content-Disposition');
-      res.setHeader('Content-Disposition', buildContentDisposition(`${req.file.originalname}${ext}`));
-      res.send(result.outputBuffer);
+      res.setHeader('X-SmartVault-Filename', encodeURIComponent(downloadName));
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-SmartVault-Codec, X-SmartVault-Original-Bytes, X-SmartVault-Stored-Bytes, X-SmartVault-Duration-Ms, X-SmartVault-Filename, Content-Disposition'
+      );
+      res.setHeader('Content-Disposition', buildContentDisposition(downloadName));
+      res.send(downloadBuffer);
     } catch (err) {
       next(err);
     }
@@ -114,8 +131,13 @@ export function createLabRouter(
         });
         return;
       }
-      const result = await engine.decompress(req.file.buffer, 'auto', config.maxFileBytes * 2);
-      const cleanName = req.file.originalname.replace(/\.svlt$/i, '') || 'restored.bin';
+      const { containerBuffer, filename: embeddedFilename } = extractSvltFilename(req.file.buffer);
+      const result = await engine.decompress(containerBuffer, 'auto', config.maxFileBytes * 2);
+
+      let cleanName = embeddedFilename ?? (req.file.originalname.replace(/\.svlt$/i, '') || 'restored');
+      if (!/\.[a-z0-9]{1,10}$/i.test(cleanName)) {
+        cleanName = `${cleanName}${inferExtensionFromBytes(result.outputBuffer) || '.bin'}`;
+      }
 
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -123,7 +145,11 @@ export function createLabRouter(
       res.setHeader('X-SmartVault-Original-Bytes', String(result.originalBytes));
       res.setHeader('X-SmartVault-Stored-Bytes', String(result.storedBytes));
       res.setHeader('X-SmartVault-Duration-Ms', String(result.durationMs));
-      res.setHeader('Access-Control-Expose-Headers', 'X-SmartVault-Codec, X-SmartVault-Original-Bytes, X-SmartVault-Stored-Bytes, X-SmartVault-Duration-Ms, Content-Disposition');
+      res.setHeader('X-SmartVault-Filename', encodeURIComponent(cleanName));
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-SmartVault-Codec, X-SmartVault-Original-Bytes, X-SmartVault-Stored-Bytes, X-SmartVault-Duration-Ms, X-SmartVault-Filename, Content-Disposition'
+      );
       res.setHeader('Content-Disposition', buildContentDisposition(cleanName));
       res.send(result.outputBuffer);
     } catch (err) {

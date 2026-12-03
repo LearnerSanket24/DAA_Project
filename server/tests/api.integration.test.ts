@@ -397,4 +397,60 @@ describe('SmartVault API Integration & Acceptance Tests (AT-01..AT-09)', () => {
       spaInstance.store.close?.();
     }
   });
+
+  it('Compression Lab preserves .docx bytes and original filename across all codecs (including STORE and renamed .svlt) & login rejects wrong credentials', async () => {
+    const badUser = await request(instance.app)
+      .post('/api/auth/login')
+      .send({ email: 'does-not-exist@example.com', password: 'password123' });
+    expect(badUser.status).toBe(401);
+
+    const badPass = await request(instance.app)
+      .post('/api/auth/login')
+      .send({ email: 'alice@example.com', password: 'completely-wrong-password' });
+    expect(badPass.status).toBe(401);
+
+    // Build a realistic incompressible ZIP/DOCX payload (random entropy + word/ entry marker)
+    const docxLike = Buffer.concat([
+      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
+      Buffer.from('word/document.xml'),
+      crypto.randomBytes(4096),
+    ]);
+
+    for (const codec of ['auto', 'huffman', 'lzw', 'rle', 'store'] as const) {
+      const compRes = await request(instance.app)
+        .post('/api/lab/compress')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .field('codec', codec)
+        .attach('file', docxLike, 'Thesis Draft.docx')
+        .buffer(true)
+        .parse((res, cb) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => cb(null, Buffer.concat(chunks)));
+        });
+
+      expect(compRes.status).toBe(200);
+      expect(decodeURIComponent(String(compRes.headers['x-smartvault-filename']))).toBe(
+        'Thesis Draft.docx.svlt'
+      );
+
+      // Even if user renames Thesis Draft.docx.svlt -> renamed.svlt, original name & extension are restored
+      const decompRes = await request(instance.app)
+        .post('/api/lab/decompress')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .attach('file', compRes.body as Buffer, 'renamed.svlt')
+        .buffer(true)
+        .parse((res, cb) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => cb(null, Buffer.concat(chunks)));
+        });
+
+      expect(decompRes.status).toBe(200);
+      expect(decodeURIComponent(String(decompRes.headers['x-smartvault-filename']))).toBe(
+        'Thesis Draft.docx'
+      );
+      expect((decompRes.body as Buffer).equals(docxLike)).toBe(true);
+    }
+  });
 });

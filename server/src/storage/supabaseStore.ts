@@ -239,7 +239,10 @@ export class SupabaseStore implements VaultRepository, AuthService {
     return null;
   }
 
-  async requestPasswordReset(email: string): Promise<PasswordResetRequestResult> {
+  async requestPasswordReset(
+    email: string,
+    options?: { redirectTo?: string }
+  ): Promise<PasswordResetRequestResult> {
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
@@ -298,7 +301,10 @@ export class SupabaseStore implements VaultRepository, AuthService {
       };
     }
 
-    const { error } = await this.publicClient.auth.resetPasswordForEmail(cleanEmail);
+    const { error } = await this.publicClient.auth.resetPasswordForEmail(
+      cleanEmail,
+      options?.redirectTo ? { redirectTo: options.redirectTo } : undefined
+    );
     if (error) {
       const isRateLimit =
         error.status === 429 || error.message.toLowerCase().includes('rate limit');

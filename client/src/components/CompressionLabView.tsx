@@ -83,7 +83,7 @@ export const CompressionLabView: React.FC<CompressionLabViewProps> = ({ api }) =
       const ms = headers.get('X-SmartVault-Duration-Ms') ?? '0';
       triggerBlobDownload(blob, filename);
       setNotice(
-        `Compressed with ${usedCodec}: ${formatBytes(orig)} → ${formatBytes(stored)} in ${ms} ms (downloaded locally; drive quota untouched)`
+        `Compressed with ${usedCodec} → "${filename}" (${formatBytes(orig)} → ${formatBytes(stored)} in ${ms} ms; drive quota untouched)`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Compression failed');
@@ -143,9 +143,12 @@ export const CompressionLabView: React.FC<CompressionLabViewProps> = ({ api }) =
                 hidden
                 onChange={(e) => {
                   const f = e.target.files?.[0] ?? null;
+                  e.target.value = '';
                   setSelectedFile(f);
                   setAnalysis(null);
                   setBenchmark(null);
+                  setError(null);
+                  setNotice(f ? `Selected "${f.name}" (${formatBytes(f.size)})` : null);
                 }}
               />
             </label>
@@ -153,7 +156,7 @@ export const CompressionLabView: React.FC<CompressionLabViewProps> = ({ api }) =
               Sample CSV
             </button>
             <button type="button" className="btn btn-sm" onClick={() => loadSampleFile('runs')}>
-              Sample RLE Runs
+              Sample RLE Text
             </button>
             <button type="button" className="btn btn-sm" onClick={() => loadSampleFile('random')}>
               Sample Random
@@ -162,7 +165,7 @@ export const CompressionLabView: React.FC<CompressionLabViewProps> = ({ api }) =
 
           <label className="btn">
             <FileDown size={15} /> Decompress .svlt File
-            <input type="file" hidden disabled={busy} onChange={handleDecompress} />
+            <input type="file" accept=".svlt,application/octet-stream" hidden disabled={busy} onChange={handleDecompress} />
           </label>
         </div>
 

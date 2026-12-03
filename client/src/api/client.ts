@@ -109,14 +109,17 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
     if (!res.ok) {
       throw await parseErrorResponse(res);
     }
+    const customFilename = res.headers.get('X-SmartVault-Filename');
     const disp = res.headers.get('Content-Disposition') ?? '';
     const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disp);
     const asciiMatch = /filename="([^"]+)"/i.exec(disp);
-    const filename = utf8Match
-      ? decodeURIComponent(utf8Match[1])
-      : asciiMatch
-        ? asciiMatch[1]
-        : 'download.bin';
+    const filename = customFilename
+      ? decodeURIComponent(customFilename)
+      : utf8Match
+        ? decodeURIComponent(utf8Match[1])
+        : asciiMatch
+          ? asciiMatch[1]
+          : 'download.bin';
     const blob = await res.blob();
     return { blob, filename, headers: res.headers };
   }
@@ -187,6 +190,18 @@ export function createApiClient(getToken: () => string | null, onUnauthorized: (
         usedBytes: number;
         storageMode: string;
       }>('/api/auth/me'),
+
+    verifyToken: async (accessToken: string) => {
+      const res = await fetch(`${API_BASE}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!res.ok) {
+        throw await parseErrorResponse(res);
+      }
+      return (await res.json()) as {
+        user: { id: string; email: string; role: UserRole; status: UserStatus };
+      };
+    },
 
     listFiles: () => request<{ files: DriveFileRecord[] }>('/api/files'),
 

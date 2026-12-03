@@ -326,8 +326,25 @@ export const PasswordResetOtpFlow: React.FC<PasswordResetOtpFlowProps> = ({
           )}
 
           {deliveryMode === 'supabase' && !devOtp && (
-            <div className="muted" style={{ fontSize: '0.8rem', lineHeight: 1.45 }}>
-              Check your inbox (and spam folder) for the 6-digit recovery code from SmartVault Auth.
+            <div
+              className="badge badge-amber"
+              style={{
+                display: 'grid',
+                gap: 4,
+                padding: '10px 12px',
+                borderRadius: 10,
+                fontSize: '0.8rem',
+                lineHeight: 1.45,
+                whiteSpace: 'normal',
+              }}
+            >
+              <strong>Supabase Auth Email Sent</strong>
+              <span>
+                Enter the 6-digit code from your email if your Supabase Reset Password template
+                includes <code className="mono">{'{{ .Token }}'}</code>. If the email only has a{' '}
+                <em>&ldquo;Reset password&rdquo;</em> link (Supabase default when SMTP/Resend is
+                not configured), click that link in your inbox to set your new password directly.
+              </span>
             </div>
           )}
 

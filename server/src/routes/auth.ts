@@ -90,7 +90,13 @@ export function createAuthRouter(
         });
         return;
       }
-      const result = await auth.requestPasswordReset(email);
+      const reqOrigin = req.get('origin')?.trim();
+      const hostHeader = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+      const proto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+      const baseOrigin = reqOrigin || (hostHeader ? `${proto}://${hostHeader}` : undefined);
+      const result = await auth.requestPasswordReset(email, {
+        redirectTo: baseOrigin ? `${baseOrigin.replace(/\/+$/, '')}/reset-password` : undefined,
+      });
       res.json(result);
     } catch (err) {
       next(err);

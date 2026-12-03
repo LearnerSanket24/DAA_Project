@@ -8,6 +8,7 @@ import {
   Shield,
   Box,
   ShieldAlert,
+  KeyRound,
 } from 'lucide-react';
 import type { AnalyticsSummary, DriveFileRecord, FolderRecord, UserRole } from '../../shared/src/types.js';
 import { type AuthSession, createApiClient } from './api/client.js';
@@ -55,6 +56,13 @@ function loadStoredSession(): AuthSession | null {
 
 export const App: React.FC = () => {
   const [session, setSession] = useState<AuthSession | null>(() => loadStoredSession());
+  const [recoveryMode, setRecoveryMode] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.location.hash.includes('type=recovery')
+  );
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryConfirm, setRecoveryConfirm] = useState('');
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [recoverySaving, setRecoverySaving] = useState(false);
   const [publicRoute, setPublicRoute] = useState<PublicRoute>(() => getRouteFromPath());
   const [tab, setTab] = useState<Tab>('dashboard');
   const [userRole, setUserRole] = useState<UserRole>('user');
@@ -73,6 +81,9 @@ export const App: React.FC = () => {
   const handleUnauthorized = useCallback(() => {
     localStorage.removeItem(SESSION_STORAGE_KEY);
     setSession(null);
+    if (isSupabaseConfigured && supabaseClient) {
+      void supabaseClient.auth.signOut().catch(() => undefined);
+    }
   }, []);
 
   const api = useMemo(
@@ -93,7 +104,10 @@ export const App: React.FC = () => {
         setSession(s);
       }
     });
-    const { data: listener } = supabaseClient.auth.onAuthStateChange((_event, sbSession) => {
+    const { data: listener } = supabaseClient.auth.onAuthStateChange((event, sbSession) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setRecoveryMode(true);
+      }
       if (sbSession?.user) {
         const s: AuthSession = {
           user: { id: sbSession.user.id, email: sbSession.user.email ?? '' },
@@ -191,6 +205,85 @@ export const App: React.FC = () => {
       setFolders([]);
       setAnalytics(null);
     }
+  }
+
+  async function handleCompleteSupabaseRecovery(e: React.FormEvent) {
+    e.preventDefault();
+    setRecoveryError(null);
+    if (recoveryPassword.length < 6) {
+      setRecoveryError('Password must be at least 6 characters.');
+      return;
+    }
+    if (recoveryPassword !== recoveryConfirm) {
+      setRecoveryError('Passwords do not match.');
+      return;
+    }
+    if (!supabaseClient) return;
+    setRecoverySaving(true);
+    try {
+      const { error } = await supabaseClient.auth.updateUser({ password: recoveryPassword });
+      if (error) throw new Error(error.message);
+      setRecoveryMode(false);
+      setRecoveryPassword('');
+      setRecoveryConfirm('');
+      if (window.location.hash || window.location.pathname !== '/') {
+        window.history.replaceState({}, '', '/');
+      }
+    } catch (err) {
+      setRecoveryError(err instanceof Error ? err.message : 'Unable to update password.');
+    } finally {
+      setRecoverySaving(false);
+    }
+  }
+
+  if (recoveryMode && session && isSupabaseConfigured && supabaseClient) {
+    return (
+      <div style={{ position: 'relative', minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 24 }}>
+        <AmbientCityBackdrop enabled={ambient3d} progress={0.15} softOverlayOpacity={0.55} />
+        <div className="card" style={{ position: 'relative', zIndex: 2, maxWidth: 440, width: '100%', padding: 28 }}>
+          <h2 style={{ margin: '0 0 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
+            <KeyRound size={20} color="#007bff" /> Set New Password
+          </h2>
+          <p className="muted" style={{ margin: '0 0 16px', fontSize: '0.88rem' }}>
+            Recovery link verified for <strong className="mono">{session.user.email}</strong>.
+          </p>
+          {recoveryError && (
+            <div className="alert alert-error" role="alert">
+              {recoveryError}
+            </div>
+          )}
+          <form onSubmit={handleCompleteSupabaseRecovery} style={{ display: 'grid', gap: 12 }}>
+            <label style={{ display: 'grid', gap: 6 }}>
+              <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>New Password</span>
+              <input
+                className="input"
+                type="password"
+                required
+                minLength={6}
+                placeholder="At least 6 characters"
+                value={recoveryPassword}
+                onChange={(e) => setRecoveryPassword(e.target.value)}
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 6 }}>
+              <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Confirm Password</span>
+              <input
+                className="input"
+                type="password"
+                required
+                minLength={6}
+                placeholder="Re-enter new password"
+                value={recoveryConfirm}
+                onChange={(e) => setRecoveryConfirm(e.target.value)}
+              />
+            </label>
+            <button type="submit" className="btn btn-primary" disabled={recoverySaving}>
+              {recoverySaving ? 'Updating Password...' : 'Save New Password & Continue'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
   }
 
   if (!session) {

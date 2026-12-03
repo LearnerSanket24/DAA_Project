@@ -53,7 +53,14 @@ export const AuthView: React.FC<AuthViewProps> = ({
             password,
           });
           if (sbErr || !data.session || !data.user) {
-            throw new Error(sbErr?.message ?? 'Sign in failed');
+            throw new Error(sbErr?.message ?? 'Invalid email or password');
+          }
+          // Verify token & account status (e.g. suspended check) against backend before entering app
+          try {
+            await api.verifyToken(data.session.access_token);
+          } catch (verifyErr) {
+            await supabaseClient.auth.signOut().catch(() => undefined);
+            throw verifyErr;
           }
           onAuthenticated({
             user: { id: data.user.id, email: data.user.email ?? email.trim() },

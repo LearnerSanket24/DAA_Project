@@ -95,7 +95,10 @@ export interface AuthService {
   register(email: string, password: string): Promise<{ user: AuthUser; accessToken: string }>;
   login(email: string, password: string): Promise<{ user: AuthUser; accessToken: string }>;
   logout(accessToken: string): Promise<void>;
-  requestPasswordReset(email: string): Promise<PasswordResetRequestResult>;
+  requestPasswordReset(
+    email: string,
+    options?: { redirectTo?: string }
+  ): Promise<PasswordResetRequestResult>;
   verifyPasswordResetOtp(email: string, otp: string): Promise<VerifyResetOtpResult>;
   confirmPasswordReset(input: {
     email: string;

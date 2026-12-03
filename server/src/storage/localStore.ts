@@ -323,7 +323,10 @@ export class LocalStore implements VaultRepository, AuthService {
     }
   }
 
-  async requestPasswordReset(email: string): Promise<PasswordResetRequestResult> {
+  async requestPasswordReset(
+    email: string,
+    _options?: { redirectTo?: string }
+  ): Promise<PasswordResetRequestResult> {
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       throw new StorageDomainError('INVALID_EMAIL', 'Please provide a valid email address', 400);
